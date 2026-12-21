@@ -9,6 +9,7 @@ Proyek ini hanya untuk analisis dan notifikasi. Tidak ada eksekusi order atau tr
 - Data harian Yahoo Finance lewat `yfinance` (`period=6mo`, `interval=1d`). Kode tanpa `.JK` otomatis ditambah suffix.
 - Indikator ditulis tangan dengan pandas/numpy (tanpa `pandas-ta`): SMA 10, SMA 20, RSI 14 Wilder, Parabolic SAR, volume MA 20.
 - Screener dua tingkat, maksimal 7 kandidat ke Gemini `gemini-3.5-flash-lite` (SDK resmi `google-genai`).
+- Setiap kandidat di laporan Telegram diawali label aksi **Beli**, **Tunggu**, atau **Lewati** plus alasan singkat.
 - CLI `main.py`, bot Telegram `bot.py`, jadwal GitHub Actions, dan logger Supabase opsional.
 
 ## Instalasi
@@ -135,6 +136,14 @@ Prioritas: `GOLDEN_CROSS`, lalu `BULLISH_ALIGNED`, lalu `BREAKOUT_MA`.
 - `vol_ratio < 1.2` → flag `NEEDS_VOLUME_CONFIRMATION`
 
 Skor komposit: `min(vol_ratio, 3.0)` + 1.0 jika SAR baru flip + 1.5 untuk `GOLDEN_CROSS` + 1.0 untuk `BULLISH_ALIGNED` + 0.7 untuk `BREAKOUT_MA`. Urutan: skor menurun, lalu Tier 1 di atas Tier 2 jika skor seri. Paling banyak 7 kandidat dikirim ke Gemini.
+
+Laporan Telegram (Gemini atau fallback jika Gemini dilewati) mengawali setiap kandidat dengan satu label:
+
+- **Beli**: Tier 1 dengan konfirmasi volume (`vol_ratio` minimal 1.2), SAR bullish, dan harga di atas MA10 serta MA20.
+- **Tunggu**: Tier 2 atau flag `NEEDS_VOLUME_CONFIRMATION`, kecuali struktur jelas lemah atau bertentangan.
+- **Lewati**: struktur lemah atau saling bertentangan (SAR tidak bullish, harga tidak di atas MA, atau status MA `BEARISH` / `CONSOLIDATION`).
+
+Label memakai angka indikator yang sudah dihitung. Harga tidak dikarang. Keputusan akhir tetap perlu cek Bid-Offer dan Broker Summary di Stockbit.
 
 ## Struktur
 
