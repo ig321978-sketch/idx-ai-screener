@@ -17,7 +17,7 @@ Proyek ini hanya untuk analisis dan notifikasi. Tidak ada eksekusi order atau tr
 
 ## Model Gemini
 
-Spesifikasi awal menyebut `gemini-2.5-flash`. Kunci API pengguna ini sudah mengembalikan **404** karena model itu tidak lagi tersedia untuk pengguna baru. Produksi tetap memakai `GEMINI_MODEL = gemini-3.5-flash-lite`, yang sudah berjalan.
+Spesifikasi awal menyebut `gemini-2.5-flash`. Kunci API pengguna ini sudah mengembalikan **404** karena model itu tidak lagi tersedia untuk pengguna baru. Default produksi adalah `gemini-3.5-flash-lite`. Variabel `GEMINI_MODEL` bersifat opsional: jika kosong atau tidak di-set, konfigurasi memakai default itu.
 
 ## Instalasi
 
@@ -37,6 +37,7 @@ Isi `.env` sesuai kebutuhan. Jangan commit file `.env`.
 | Variabel | Wajib? | Keterangan |
 | --- | --- | --- |
 | `GEMINI_API_KEY` | Untuk analisis AI | Jika kosong, dry-run tetap mencetak indikator dan berita, lalu memakai fallback deterministik. |
+| `GEMINI_MODEL` | Opsional | Nama model Gemini. Jika kosong atau tidak di-set, dipakai `gemini-3.5-flash-lite`. |
 | `TELEGRAM_TOKEN` | Untuk kirim notifikasi / bot | Token bot Telegram. |
 | `TELEGRAM_CHAT_ID` | Untuk kirim notifikasi / bot | Chat yang diizinkan. Bot menolak chat lain. |
 | `SUPABASE_URL` | Opsional | Jika kosong bersama `SUPABASE_KEY`, logger database dilewati. |
@@ -49,6 +50,7 @@ Jalankan `schema.sql` di SQL editor Supabase sebelum mengaktifkan logger. Unique
 Di repository: **Settings → Secrets and variables → Actions**, tambahkan:
 
 - `GEMINI_API_KEY`
+- `GEMINI_MODEL` (opsional; jika tidak di-set atau kosong, dipakai `gemini-3.5-flash-lite`)
 - `TELEGRAM_TOKEN`
 - `TELEGRAM_CHAT_ID`
 - `SUPABASE_URL` (boleh kosong)
