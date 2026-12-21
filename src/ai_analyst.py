@@ -1,4 +1,4 @@
-"""Gemini technical + sentiment analyst using the official google-genai SDK."""
+"""Gemini short-term momentum analyst using the official google-genai SDK."""
 
 from __future__ import annotations
 
@@ -29,15 +29,22 @@ SENTIMENT_POS = "Positif"
 SENTIMENT_NEU = "Netral"
 SENTIMENT_NEG = "Negatif"
 NO_NEWS_SENTENCE = (
-    "Tidak ada berita relevan dari Google News dalam 5 hari terakhir."
+    "Tidak ada katalis berita signifikan dalam 5 hari terakhir; "
+    "pergerakan murni teknikal."
 )
 
 FLAG_NEEDS_VOLUME = "NEEDS_VOLUME_CONFIRMATION"
 FLAG_LOW_LIQUIDITY = "LOW_LIQUIDITY"
+FLAG_OVEREXTENDED = "OVEREXTENDED"
+FLAG_WEAK_CLOSE = "WEAK_CLOSE"
+FLAG_HIGH_UPPER_SHADOW = "HIGH_UPPER_SHADOW"
 TIER_1 = 1
 TIER_2 = 2
 MA_BEARISH = "BEARISH"
 MA_CONSOLIDATION = "CONSOLIDATION"
+MA_EMA_GOLDEN_CROSS = "EMA_GOLDEN_CROSS"
+CLOSE_STRENGTH_MIN = 0.65
+HIGH_UPPER_SHADOW_MIN = 0.40
 
 NEGATIVE_NEWS_RE = re.compile(
     r"suspensi|suspension|suspend|delisting|pailit|gagal bayar|default|"
@@ -46,14 +53,15 @@ NEGATIVE_NEWS_RE = re.compile(
 )
 
 SYSTEM_INSTRUCTION = """
-Anda adalah analis teknikal dan sentimen BEI yang objektif dan disiplin risiko.
-Jangan memakai bahasa hype. Pahami fraksi harga IDX dan likuiditas saham.
+Anda adalah analis Short-Term Momentum & BSJP untuk saham BEI/IDX.
+Horizon holding 1-5 hari bursa. Anti-FOMO: jangan kejar harga yang sudah
+overextended. Pahami fraksi harga IDX dan likuiditas. Jangan memakai bahasa hype.
 Gunakan hanya data yang diberikan. Jangan mengarang angka, harga, atau berita.
 Keluarkan HTML Telegram saja: <b>, <i>, dan <code>. Jangan pakai Markdown.
 Jangan pakai tag lain seperti <br>, <p>, <ul>, <li>, <div>, atau tag kosong <>.
 Jangan tulis karakter <, >, atau & secara mentah di luar tag. Untuk perbandingan
-tulis kata "di bawah" atau "di atas", misalnya "vol ratio di bawah 1.2",
-bukan "vol ratio < 1.2".
+tulis kata "di bawah" atau "di atas", misalnya "vol ratio di bawah 1.3",
+bukan "vol ratio < 1.3".
 
 Struktur laporan Telegram HTML:
 1. Sentimen IHSG dalam 1-2 kalimat, berdasarkan berita IHSG yang diberikan.
@@ -61,18 +69,26 @@ Struktur laporan Telegram HTML:
    - nomor, ticker, [BLUE-CHIP] atau [LAPIS 2 - AGRESIF], close, % perubahan, tier
    - rekomendasi tepat salah satu: BUY ON CLOSE, BUY ON WEAKNESS, WAIT & SEE, HINDARI
    - sentimen berita: Positif, Netral, atau Negatif. Jika tidak ada berita, tulis
-     persis: Tidak ada berita relevan dari Google News dalam 5 hari terakhir.
-   - bacaan teknikal termasuk vol_ratio dan tx_value_bn
-   - rencana trading: entry, TP1/TP2, stop dari SAR atau MA20, perkiraan R:R
-   - catatan risiko jika volume tipis, upper shadow panjang, atau LOW_LIQUIDITY.
-     Untuk midcap agresif, sarankan ukuran posisi lebih kecil.
+     persis: Tidak ada katalis berita signifikan dalam 5 hari terakhir; pergerakan murni teknikal.
+   - bacaan teknikal: EMA5, EMA10, SMA20, SAR, RSI, ATR, close_strength,
+     vol_ratio_10, tx_value_bn, jarak ke EMA5
+   - rencana trading 1-5 hari:
+     entry close 15:40-15:50 WIB atau pullback ke EMA5;
+     TP1 1-2 hari, +3 sampai +5% atau high_5d;
+     TP2 3-5 hari, +6 sampai +10% atau high_10d;
+     stop ketat dari low hari ini, EMA5, atau maksimal -3% bluechip / -4% midcap.
+     Jangan pakai SMA20 jika stop itu terlalu lebar.
+     Sertakan perkiraan R:R dan time-stop hari 3-5 jika harga sideways.
+   - catatan risiko jika volume tipis, close lemah, overextended, upper shadow
+     panjang, atau LOW_LIQUIDITY. Untuk midcap agresif, sarankan ukuran posisi
+     lebih kecil.
 3. Berita negatif kuat (suspensi, rugi besar, gagal bayar, gugatan) HARUS
    menurunkan rekomendasi ke WAIT & SEE atau HINDARI meskipun teknikal bullish.
 4. Tutup dengan catatan cek Bid-Offer dan Broker Summary di Stockbit sebelum
-   15:50 WIB pre-close.
+   15:50 WIB.
 
 Jika tidak ada kandidat, tetap tulis sentimen IHSG dan nyatakan tidak ada
-sinyal valid hari ini.
+sinyal valid 1-5 hari hari ini.
 """.strip()
 
 
@@ -138,30 +154,91 @@ def has_strong_negative_news(row: dict[str, Any]) -> bool:
     return False
 
 
+def max_stop_pct(category: str) -> float:
+    return 3.0 if category == CATEGORY_BLUECHIP else 4.0
+
+
+def trading_plan(row: dict[str, Any]) -> dict[str, Any]:
+    """Deterministic 1-5 day plan from supplied prices. Does not invent levels."""
+    close = _as_float(row.get("close")) or 0.0
+    low = _as_float(row.get("low")) or close
+    ema5 = _as_float(row.get("ema5")) or close
+    high_5d = _as_float(row.get("high_5d")) or close
+    high_10d = _as_float(row.get("high_10d")) or close
+    category = str(row.get("category") or CATEGORY_MIDCAP)
+    stop_pct = max_stop_pct(category)
+    floor = close * (1.0 - stop_pct / 100.0) if close else 0.0
+
+    tight_levels = [level for level in (low, ema5) if 0 < level < close]
+    if tight_levels:
+        stop = max(tight_levels)
+        if stop < floor:
+            stop = floor
+    else:
+        stop = floor
+
+    tp1_pct = close * 1.04
+    tp2_pct = close * 1.08
+    tp1 = high_5d if high_5d > close else tp1_pct
+    if tp1 > close * 1.05:
+        tp1 = close * 1.05
+    if tp1 < close * 1.03:
+        tp1 = close * 1.03
+    tp2 = high_10d if high_10d > tp1 else tp2_pct
+    if tp2 > close * 1.10:
+        tp2 = close * 1.10
+    if tp2 < close * 1.06:
+        tp2 = close * 1.06
+
+    risk = close - stop if close and stop < close else 0.0
+    reward = tp1 - close if tp1 > close else 0.0
+    rr = (reward / risk) if risk else 0.0
+    return {
+        "entry_close": close,
+        "entry_pullback": ema5,
+        "tp1": tp1,
+        "tp2": tp2,
+        "stop": stop,
+        "stop_pct": stop_pct,
+        "rr": rr,
+    }
+
+
 def _weak_or_conflicting_reason(row: dict[str, Any]) -> str | None:
-    """Return a skip reason when SAR, MA, or price structure is weak or mixed."""
+    """Return a skip reason when SAR, EMA, or close structure is weak or mixed."""
     sar_bullish = bool(row.get("sar_bullish"))
     ma_status = str(row.get("ma_status") or "")
     close = _as_float(row.get("close"))
-    ma10 = _as_float(row.get("ma10"))
+    ema5 = _as_float(row.get("ema5"))
+    ema10 = _as_float(row.get("ema10"))
     ma20 = _as_float(row.get("ma20"))
+    strength = _as_float(row.get("close_strength")) or 0.0
 
-    price_above_mas = (
+    price_ok = (
         close is not None
-        and ma10 is not None
+        and ema5 is not None
         and ma20 is not None
-        and close > ma10
+        and close > ema5
         and close > ma20
     )
+    ema_ok = (
+        ema5 is not None
+        and ema10 is not None
+        and (ema5 > ema10 or ma_status == MA_EMA_GOLDEN_CROSS)
+    )
 
-    if not sar_bullish and price_above_mas:
-        return "struktur bertentangan: harga di atas MA tetapi SAR tidak bullish"
-    if sar_bullish and not price_above_mas:
-        return "struktur bertentangan: SAR bullish tetapi harga tidak di atas MA10 dan MA20"
+    if not sar_bullish and price_ok:
+        return "struktur bertentangan: harga di atas EMA5/SMA20 tetapi SAR tidak bullish"
+    if sar_bullish and not price_ok:
+        return "struktur bertentangan: SAR bullish tetapi close tidak di atas EMA5 dan SMA20"
     if not sar_bullish:
         return "struktur lemah: SAR tidak bullish"
-    if not price_above_mas:
-        return "struktur lemah: harga tidak di atas MA10 dan MA20"
+    if not price_ok:
+        return "struktur lemah: close tidak di atas EMA5 dan SMA20"
+    if not ema_ok:
+        return "struktur lemah: EMA5 belum di atas EMA10"
+    if strength < CLOSE_STRENGTH_MIN:
+        return "close lemah: close_strength di bawah 0.65"
     if ma_status == MA_BEARISH:
         return "struktur lemah: status MA BEARISH"
     if ma_status == MA_CONSOLIDATION:
@@ -170,10 +247,7 @@ def _weak_or_conflicting_reason(row: dict[str, Any]) -> str | None:
 
 
 def recommend_action(row: dict[str, Any]) -> tuple[str, str]:
-    """Map supplied indicators and news to a recommendation plus a short reason.
-
-    Uses only fields already on the candidate row. Does not invent prices.
-    """
+    """Map supplied indicators and news to a recommendation plus a short reason."""
     if has_strong_negative_news(row):
         return REC_AVOID, "berita negatif kuat; downgrade meski teknikal mendukung"
 
@@ -183,38 +257,44 @@ def recommend_action(row: dict[str, Any]) -> tuple[str, str]:
 
     flags = _flags(row)
     tier = _as_tier(row.get("tier"))
-    vol_ratio = _as_float(row.get("vol_ratio"))
+    vol_ratio = _as_float(row.get("vol_ratio_10"))
     vol_text = _fmt(vol_ratio) if vol_ratio is not None else "n/a"
     category = str(row.get("category") or CATEGORY_MIDCAP)
-    vol_min = 1.2 if category == CATEGORY_BLUECHIP else 1.5
+    vol_min = 1.3 if category == CATEGORY_BLUECHIP else 1.5
     needs_volume = FLAG_NEEDS_VOLUME in flags or (
         vol_ratio is not None and vol_ratio < vol_min
     )
     upper_shadow = _as_float(row.get("upper_shadow_ratio")) or 0.0
+    dist = _as_float(row.get("dist_from_ema5_pct")) or 0.0
+    dist_max = 5.0 if category == CATEGORY_BLUECHIP else 7.0
     low_liquidity = FLAG_LOW_LIQUIDITY in flags or bool(row.get("low_liquidity"))
 
     if low_liquidity:
         return REC_WAIT, "likuiditas di bawah ambang; tunggu konfirmasi"
 
+    if FLAG_OVEREXTENDED in flags or dist > dist_max:
+        return REC_BUY_WEAKNESS, "harga overextended dari EMA5; tunggu pullback"
+
+    if FLAG_WEAK_CLOSE in flags:
+        return REC_WAIT, "close lemah; jangan kejar di pre-close"
+
+    if FLAG_HIGH_UPPER_SHADOW in flags or upper_shadow >= HIGH_UPPER_SHADOW_MIN:
+        return REC_BUY_WEAKNESS, "upper shadow panjang; lebih aman beli saat pelemahan"
+
     if tier == TIER_2 or needs_volume:
         return (
             REC_WAIT,
-            f"volume belum konfirmasi (vol_ratio {vol_text})",
+            f"volume belum konfirmasi (vol_ratio_10 {vol_text})",
         )
 
-    if upper_shadow >= 0.45:
-        return REC_BUY_WEAKNESS, "upper shadow panjang; lebih aman beli saat pelemahan"
-
-    close = _as_float(row.get("close"))
-    ma10 = _as_float(row.get("ma10"))
-    if close is not None and ma10 is not None and close > ma10 * 1.04:
-        return REC_BUY_WEAKNESS, "harga sudah menjauh dari MA10; tunggu pullback"
+    if dist >= dist_max * 0.7:
+        return REC_BUY_WEAKNESS, "harga sudah menjauh dari EMA5; tunggu pullback"
 
     if tier == TIER_1 or tier is None:
-        setup = "Tier 1" if tier == TIER_1 else "setup kuat"
+        setup = "Tier 1" if tier == TIER_1 else "setup momentum"
         return (
             REC_BUY_CLOSE,
-            f"{setup} dengan konfirmasi volume (vol_ratio {vol_text})",
+            f"{setup} dengan konfirmasi volume (vol_ratio_10 {vol_text})",
         )
 
     return REC_WAIT, "struktur atau tier belum mendukung aksi beli"
@@ -244,23 +324,36 @@ def _news_block(items: list[dict[str, str]]) -> str:
 def candidate_block(row: dict[str, Any]) -> str:
     flags = ", ".join(_flags(row)) or "-"
     label, reason = recommend_action(row)
+    plan = trading_plan(row)
     category = str(row.get("category") or CATEGORY_MIDCAP)
     return (
         f"Ticker: {row.get('ticker')}\n"
         f"Kategori: {category} {category_label(category)}\n"
         f"Tanggal: {row.get('date')}\n"
-        f"Close: {_fmt(row.get('close'))} ({_fmt(row.get('pct_change'))}%)\n"
+        f"OHLC: {_fmt(row.get('open'))} / {_fmt(row.get('high'))} / "
+        f"{_fmt(row.get('low'))} / {_fmt(row.get('close'))} "
+        f"({_fmt(row.get('pct_change'))}%)\n"
         f"Tier: {row.get('tier') or 'N/A'} | Flags: {flags}\n"
-        f"MA10: {_fmt(row.get('ma10'))} | MA20: {_fmt(row.get('ma20'))} | "
-        f"Status MA: {row.get('ma_status')}\n"
+        f"EMA5: {_fmt(row.get('ema5'))} | EMA10: {_fmt(row.get('ema10'))} | "
+        f"SMA20: {_fmt(row.get('ma20'))} | Status: {row.get('ma_status')}\n"
+        f"Jarak ke EMA5: {_fmt(row.get('dist_from_ema5_pct'))}% | "
+        f"close_strength: {_fmt(row.get('close_strength'), 3)} "
+        f"({_fmt(row.get('close_strength_pct'))}%)\n"
         f"SAR: {_fmt(row.get('sar_value'))} | SAR bullish: {row.get('sar_bullish')} | "
         f"SAR baru flip: {row.get('sar_just_flipped')}\n"
-        f"RSI14: {_fmt(row.get('rsi14'))} | Vol ratio: {_fmt(row.get('vol_ratio'))}\n"
+        f"RSI14: {_fmt(row.get('rsi14'))} | ATR14: {_fmt(row.get('atr14'))} "
+        f"({_fmt(row.get('atr_pct'))}%)\n"
+        f"Vol ratio 10: {_fmt(row.get('vol_ratio_10'))} | "
         f"Nilai transaksi: {_fmt(row.get('tx_value_bn'))} miliar IDR\n"
-        f"High 20d: {_fmt(row.get('high_20d'))} | Low 20d: {_fmt(row.get('low_20d'))}\n"
+        f"High 5d: {_fmt(row.get('high_5d'))} | High 10d: {_fmt(row.get('high_10d'))} | "
+        f"Low 5d: {_fmt(row.get('low_5d'))}\n"
         f"Upper shadow ratio: {_fmt(row.get('upper_shadow_ratio'), 3)}\n"
         f"Score: {_fmt(row.get('score'))}\n"
         f"Rekomendasi acuan: {label} — {reason}\n"
+        f"Rencana acuan: entry close {_fmt(plan['entry_close'])} atau pullback EMA5 "
+        f"{_fmt(plan['entry_pullback'])}; TP1 {_fmt(plan['tp1'])}; TP2 {_fmt(plan['tp2'])}; "
+        f"SL {_fmt(plan['stop'])} (maks -{_fmt(plan['stop_pct'], 0)}%); "
+        f"R:R {_fmt(plan['rr'])}; time-stop hari 3-5 jika sideways.\n"
         f"Berita 5 hari:\n{_news_block(_news_items(row))}"
     )
 
@@ -272,15 +365,16 @@ def build_prompt(
     ihsg_block = _news_block(ihsg_news or [])
     if not candidates:
         return (
-            "Tidak ada kandidat yang lolos filter hari ini.\n"
+            "Tidak ada kandidat momentum 1-5 hari yang lolos filter hari ini.\n"
             "Tulis sentimen IHSG 1-2 kalimat dari berita berikut, lalu nyatakan "
-            "tidak ada sinyal valid hari ini.\n\n"
+            "tidak ada sinyal valid 1-5 hari hari ini.\n\n"
             f"Berita IHSG:\n{ihsg_block}"
         )
     blocks = "\n\n".join(candidate_block(row) for row in candidates)
     return (
-        "Analisis IHSG dan kandidat saham IDX berikut. Gunakan angka dan berita "
-        "yang diberikan. Jangan mengarang harga atau judul berita.\n"
+        "Analisis IHSG dan kandidat momentum jangka pendek IDX berikut. "
+        "Horizon 1-5 hari bursa, anti-FOMO. Gunakan angka dan berita yang "
+        "diberikan. Jangan mengarang harga atau judul berita.\n"
         "Setiap kandidat harus memakai tepat satu rekomendasi: "
         "BUY ON CLOSE, BUY ON WEAKNESS, WAIT & SEE, atau HINDARI.\n"
         "Berita negatif kuat harus menurunkan rekomendasi ke WAIT & SEE atau HINDARI.\n\n"
@@ -344,7 +438,7 @@ def fallback_html(
     ihsg_news: list[dict[str, str]] | None = None,
 ) -> str:
     lines = [
-        "<b>IDX AI Screener</b>",
+        "<b>IDX Short-Term Momentum</b>",
         "<b>Analisis AI dilewati</b>",
         f"<i>{html.escape(reason)}</i>",
         "",
@@ -353,10 +447,10 @@ def fallback_html(
     lines.append("")
 
     if not candidates:
-        lines.append("<b>Tidak ada sinyal valid hari ini.</b>")
+        lines.append("<b>Tidak ada sinyal valid 1-5 hari hari ini.</b>")
         lines.append("")
         lines.append(
-            "<i>Cek Bid-Offer dan Broker Summary di Stockbit sebelum 15:50 WIB pre-close.</i>"
+            "<i>Cek Bid-Offer dan Broker Summary di Stockbit sebelum 15:50 WIB.</i>"
         )
         return sanitize_telegram_html("\n".join(lines))
 
@@ -366,6 +460,7 @@ def fallback_html(
         rec, rec_reason = recommend_action(row)
         sentiment = news_sentiment_fallback(row)
         flags = _flags(row)
+        plan = trading_plan(row)
         lines.append(
             f"<b>{index}. {ticker}</b> {html.escape(category_label(category))} "
             f"close <code>{_fmt(row.get('close'))}</code> "
@@ -380,21 +475,38 @@ def fallback_html(
                 source = html.escape(str(item.get("source") or "-"))
                 lines.append(f"• {title} <i>({source})</i>")
         lines.append(
-            f"Teknikal: RSI <code>{_fmt(row.get('rsi14'))}</code> "
+            f"Teknikal: EMA5 <code>{_fmt(row.get('ema5'))}</code> "
+            f"EMA10 <code>{_fmt(row.get('ema10'))}</code> "
+            f"SMA20 <code>{_fmt(row.get('ma20'))}</code> "
+            f"RSI <code>{_fmt(row.get('rsi14'))}</code> "
             f"SAR <code>{_fmt(row.get('sar_value'))}</code> "
-            f"vol_ratio <code>{_fmt(row.get('vol_ratio'))}</code> "
+            f"close_strength <code>{_fmt(row.get('close_strength'), 3)}</code> "
+            f"vol_ratio_10 <code>{_fmt(row.get('vol_ratio_10'))}</code> "
             f"tx_value_bn <code>{_fmt(row.get('tx_value_bn'))}</code>"
         )
-        stop = row.get("sar_value") if row.get("sar_bullish") else row.get("ma20")
         lines.append(
-            f"Rencana: entry dekat close/MA10 <code>{_fmt(row.get('ma10'))}</code>, "
-            f"TP1 <code>{_fmt(row.get('high_20d'))}</code>, "
-            f"stop SAR/MA20 <code>{_fmt(stop)}</code>."
+            f"Rencana 1-5 hari: entry close 15:40-15:50 "
+            f"<code>{_fmt(plan['entry_close'])}</code> atau pullback EMA5 "
+            f"<code>{_fmt(plan['entry_pullback'])}</code>; "
+            f"TP1 1-2 hari <code>{_fmt(plan['tp1'])}</code> "
+            f"(+3 sampai +5% atau high_5d <code>{_fmt(row.get('high_5d'))}</code>); "
+            f"TP2 3-5 hari <code>{_fmt(plan['tp2'])}</code> "
+            f"(+6 sampai +10% atau high_10d <code>{_fmt(row.get('high_10d'))}</code>); "
+            f"SL ketat <code>{_fmt(plan['stop'])}</code> "
+            f"(low hari ini / EMA5 / maks -{_fmt(plan['stop_pct'], 0)}%, bukan SMA20); "
+            f"R:R <code>{_fmt(plan['rr'])}</code>; "
+            f"time-stop hari 3-5 jika sideways."
         )
         risk_notes: list[str] = []
         if FLAG_NEEDS_VOLUME in flags:
             risk_notes.append("volume tipis / belum konfirmasi")
-        if (_as_float(row.get("upper_shadow_ratio")) or 0) >= 0.45:
+        if FLAG_WEAK_CLOSE in flags:
+            risk_notes.append("close lemah")
+        if FLAG_OVEREXTENDED in flags:
+            risk_notes.append("overextended dari EMA5")
+        if FLAG_HIGH_UPPER_SHADOW in flags or (
+            (_as_float(row.get("upper_shadow_ratio")) or 0) >= HIGH_UPPER_SHADOW_MIN
+        ):
             risk_notes.append("upper shadow panjang")
         if FLAG_LOW_LIQUIDITY in flags or row.get("low_liquidity"):
             risk_notes.append("LOW_LIQUIDITY")
@@ -405,6 +517,6 @@ def fallback_html(
         lines.append("")
 
     lines.append(
-        "<i>Cek Bid-Offer dan Broker Summary di Stockbit sebelum 15:50 WIB pre-close.</i>"
+        "<i>Cek Bid-Offer dan Broker Summary di Stockbit sebelum 15:50 WIB.</i>"
     )
     return sanitize_telegram_html("\n".join(lines))

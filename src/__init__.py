@@ -1,3 +1,3 @@
-"""IDX AI Stock Screener & Analyst Pipeline."""
+"""IDX AI Short-Term Momentum Screener."""
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"

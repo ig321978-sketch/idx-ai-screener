@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telegram polling bot for on-demand IDX analysis."""
+"""Telegram polling bot for on-demand IDX short-term momentum analysis."""
 
 from __future__ import annotations
 
@@ -75,9 +75,14 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await _guard(update):
         return
     text = (
-        "<b>IDX AI Screener Bot</b>\n"
-        "/analisa &lt;KODE&gt; — indikator + berita + analisis satu saham\n"
-        "/scan — pindai watchlist\n"
+        "<b>IDX Short-Term Momentum Bot</b>\n"
+        "Strategi 1-5 hari bursa (BSJP): cari momentum EMA5/EMA10, SAR bullish, "
+        "close kuat, dan volume. Anti-FOMO: jangan kejar harga yang sudah jauh "
+        "dari EMA5. Entry di pre-close 15:40-15:50 WIB atau pullback ke EMA5. "
+        "Stop ketat, TP1 1-2 hari, TP2 3-5 hari, time-stop jika sideways.\n"
+        "/analisa &lt;KODE&gt; — indikator + berita + analisis satu saham "
+        "(tetap jalan meski tidak lolos filter; flag risiko dilampirkan)\n"
+        "/scan — pindai watchlist momentum 1-5 hari\n"
         "/watchlist — tampilkan daftar pantau per kategori\n"
         "/add &lt;KODE&gt; [bluechip|midcap] — tambah kode (default midcap)\n"
         "/remove &lt;KODE&gt; — hapus kode\n"

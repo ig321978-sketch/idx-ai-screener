@@ -1,4 +1,4 @@
--- Supabase / Postgres schema for IDX screener signals.
+-- Supabase / Postgres schema for IDX short-term momentum signals.
 -- Unique (signal_date, ticker) prevents duplicate inserts in the same session.
 
 create table if not exists stock_signals (
@@ -8,11 +8,14 @@ create table if not exists stock_signals (
   category text,
   tier integer,
   close_price numeric,
-  ma10 numeric,
+  pct_change numeric,
+  ema5 numeric,
+  ema10 numeric,
   ma20 numeric,
   sar_value numeric,
   rsi14 numeric,
-  vol_ratio numeric,
+  close_strength_pct numeric,
+  vol_ratio_10 numeric,
   tx_value_bn numeric,
   ai_recommendation text,
   ai_summary text,
@@ -20,8 +23,13 @@ create table if not exists stock_signals (
   unique (signal_date, ticker)
 );
 
--- Expand an existing table created by the previous schema.
+-- Expand an existing table created by a previous schema.
 alter table stock_signals add column if not exists category text;
+alter table stock_signals add column if not exists pct_change numeric;
+alter table stock_signals add column if not exists ema5 numeric;
+alter table stock_signals add column if not exists ema10 numeric;
+alter table stock_signals add column if not exists close_strength_pct numeric;
+alter table stock_signals add column if not exists vol_ratio_10 numeric;
 alter table stock_signals add column if not exists tx_value_bn numeric;
 alter table stock_signals add column if not exists ai_recommendation text;
 
