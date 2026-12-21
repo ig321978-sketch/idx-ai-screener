@@ -2,10 +2,8 @@ name: IDX Screener
 
 on:
   schedule:
-    # 11:45 WIB, sebelum tutup sesi 1
-    - cron: "45 4 * * 1-5"
-    # 15:30 WIB, sebelum tutup sesi 2
-    - cron: "30 8 * * 1-5"
+    # 15:25 WIB, laporan sekitar 15:30 WIB sebelum pre-close
+    - cron: "25 8 * * 1-5"
   workflow_dispatch:
 
 jobs:

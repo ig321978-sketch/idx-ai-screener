@@ -1,30 +1,4 @@
 {
-  "tickers": [
-    "IMPC",
-    "BBCA",
-    "BBRI",
-    "BMRI",
-    "BBNI",
-    "TLKM",
-    "ASII",
-    "UNVR",
-    "ICBP",
-    "INDF",
-    "KLBF",
-    "ANTM",
-    "MDKA",
-    "ADRO",
-    "PTBA",
-    "ITMG",
-    "UNTR",
-    "SMGR",
-    "INTP",
-    "CPIN",
-    "JPFA",
-    "ACES",
-    "MAPI",
-    "ERAA",
-    "EXCL",
-    "ISAT"
-  ]
+  "liquid_bluechip": ["BBCA","BBRI","BMRI","BBNI","TLKM","ASII","UNTR","ICBP","KLBF","AMMN","BREN","ANTM","INCO","PTBA","PGAS"],
+  "midcap_aggressive": ["IMPC","BRMS","MEDC","ENRG","ESSA","RAJA","PTRO","CUAN","PGEO","MBMA","NCKL","MAPI","SSIA","CTRA","AUTO"]
 }

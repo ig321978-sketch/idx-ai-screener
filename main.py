@@ -11,6 +11,7 @@ from typing import Any
 from src.ai_analyst import GeminiUnavailable, analyze_candidates, fallback_html
 from src.config import gemini_configured, load_watchlist, normalize_ticker, setup_logging
 from src.db_logger import log_signals
+from src.news_fetcher import attach_news, fetch_ihsg_news, format_news_lines
 from src.screener import analyze_ticker, screen_watchlist
 from src.telegram_notifier import send_html
 
@@ -19,7 +20,7 @@ logger = logging.getLogger("main")
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Screener saham IDX + analis Gemini + notifikasi Telegram"
+        description="Screener saham IDX + berita + analis Gemini + notifikasi Telegram"
     )
     parser.add_argument(
         "--dry-run",
@@ -38,6 +39,7 @@ def format_indicator_table(row: dict[str, Any]) -> str:
     flags = ", ".join(row.get("flags") or []) or "-"
     lines = [
         f"=== {row['ticker']} ===",
+        f"category          : {row.get('category')}",
         f"date              : {row['date']}",
         f"open              : {row['open']:.4f}",
         f"high              : {row['high']:.4f}",
@@ -57,6 +59,8 @@ def format_indicator_table(row: dict[str, Any]) -> str:
         f"volume            : {row['volume']:.0f}",
         f"vol_ma20          : {row['vol_ma20']:.2f}",
         f"vol_ratio         : {row['vol_ratio']:.4f}",
+        f"tx_value_idr      : {row.get('tx_value_idr', 0):.2f}",
+        f"tx_value_bn       : {row.get('tx_value_bn', 0):.2f}",
         f"high_20d          : {row['high_20d']:.4f}",
         f"low_20d           : {row['low_20d']:.4f}",
         f"upper_shadow_ratio: {row['upper_shadow_ratio']:.4f}",
@@ -64,39 +68,49 @@ def format_indicator_table(row: dict[str, Any]) -> str:
         f"flags             : {flags}",
         f"score             : {row.get('score', 0):.4f}",
     ]
+    news = row.get("news")
+    if news is not None:
+        lines.append("news              :")
+        lines.extend(f"  {item}" for item in format_news_lines(news))
     return "\n".join(lines)
 
 
-def run_ai(candidates: list[dict[str, Any]], dry_run: bool) -> tuple[str, bool]:
-    """Return (html_or_text, gemini_ran)."""
-    if not candidates:
-        note = "Tidak ada kandidat yang lolos filter."
-        print(note)
-        return note, False
+def print_ihsg_news(ihsg_news: list[dict[str, str]]) -> None:
+    print("=== IHSG news ===")
+    for line in format_news_lines(ihsg_news):
+        print(line)
 
+
+def run_ai(
+    candidates: list[dict[str, Any]],
+    dry_run: bool,
+    ihsg_news: list[dict[str, str]] | None = None,
+) -> tuple[str, bool]:
+    """Return (html_or_text, gemini_ran)."""
     if not gemini_configured():
         reason = "GEMINI_API_KEY tidak tersedia; analisis AI dilewati."
         print(reason)
         logger.warning(reason)
-        return fallback_html(candidates, reason), False
+        return fallback_html(candidates, reason, ihsg_news=ihsg_news), False
 
     try:
-        text = analyze_candidates(candidates)
+        text = analyze_candidates(candidates, ihsg_news=ihsg_news)
         print("\n--- Analisis Gemini ---")
         print(text)
+        print("Gemini: berjalan")
         return text, True
     except GeminiUnavailable as exc:
         reason = str(exc)
         print(f"Analisis AI dilewati: {reason}")
         if dry_run:
-            return fallback_html(candidates, reason), False
+            return fallback_html(candidates, reason, ihsg_news=ihsg_news), False
         raise
     except Exception as exc:  # noqa: BLE001
         reason = f"Gemini gagal: {exc}"
         logger.error(reason)
         print(reason)
         if dry_run:
-            return fallback_html(candidates, reason), False
+            return fallback_html(candidates, reason, ihsg_news=ihsg_news), False
         raise
 
 
@@ -109,8 +123,15 @@ def handle_single(ticker: str, dry_run: bool) -> int:
         print(f"Gagal menganalisis {code}: {exc}")
         return 1
 
+    ihsg_news = fetch_ihsg_news()
+    snapshot = attach_news([snapshot])[0]
+    print_ihsg_news(ihsg_news)
+    print()
     print(format_indicator_table(snapshot))
-    analysis, _gemini_ran = run_ai([snapshot], dry_run=dry_run)
+    analysis, gemini_ran = run_ai([snapshot], dry_run=dry_run, ihsg_news=ihsg_news)
+    if not gemini_ran:
+        print("Gemini: dilewati")
+        print(analysis)
 
     if not dry_run:
         payload = analysis if analysis.startswith("<") else f"<pre>{analysis}</pre>"
@@ -127,27 +148,38 @@ def handle_scan(dry_run: bool) -> int:
     logger.info("Memindai %s ticker", len(watchlist))
     result = screen_watchlist(watchlist)
 
-    print(f"Dipindai: {len(result['analyzed'])} | Gagal: {len(result['failed'])}")
+    print(
+        f"Dipindai: {len(result['analyzed'])} | Gagal: {len(result['failed'])} | "
+        f"Likuiditas rendah: {len(result.get('excluded_liquidity') or [])}"
+    )
     if result["failed"]:
         print("Ticker gagal:")
         for item in result["failed"]:
             print(f"  - {item['ticker']}: {item['error']}")
+    if result.get("excluded_liquidity"):
+        skipped = ", ".join(row["ticker"] for row in result["excluded_liquidity"])
+        print(f"Dilewati karena likuiditas: {skipped}")
 
     print(f"Kandidat lolos filter: {len(result['candidates'])}")
-    for row in result["selected"]:
+    ihsg_news = fetch_ihsg_news()
+    print_ihsg_news(ihsg_news)
+    selected = attach_news(result["selected"])
+    for row in selected:
         print()
         print(format_indicator_table(row))
 
-    analysis, _gemini_ran = run_ai(result["selected"], dry_run=dry_run)
+    analysis, gemini_ran = run_ai(selected, dry_run=dry_run, ihsg_news=ihsg_news)
+    if not gemini_ran:
+        print("Gemini: dilewati")
+        print(analysis)
 
     send_failed = False
     if not dry_run:
-        header = "<b>IDX AI Screener</b>\n"
-        payload = header + (analysis if analysis.startswith("<") else analysis)
+        payload = analysis if str(analysis).startswith("<") else f"<pre>{analysis}</pre>"
         if not send_html(payload):
             logger.error("Pengiriman Telegram gagal")
             send_failed = True
-        log_signals(result["selected"], ai_summary=analysis)
+        log_signals(selected, ai_summary=analysis)
 
     if send_failed:
         return 1

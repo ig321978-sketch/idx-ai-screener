@@ -11,15 +11,23 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 
 from src.ai_analyst import GeminiUnavailable, analyze_candidates, fallback_html
 from src.config import (
+    CATEGORY_BLUECHIP,
+    CATEGORY_MIDCAP,
     TELEGRAM_CHAT_ID,
     TELEGRAM_TOKEN,
+    WATCHLIST_BLUECHIP_KEY,
+    WATCHLIST_MIDCAP_KEY,
+    add_watchlist_ticker,
     gemini_configured,
-    load_watchlist,
+    load_watchlist_groups,
     normalize_ticker,
-    save_watchlist,
+    parse_watchlist_category,
+    remove_watchlist_ticker,
     setup_logging,
+    ticker_category,
 )
 from src.data_fetcher import ticker_exists
+from src.news_fetcher import attach_news, fetch_ihsg_news
 from src.screener import analyze_ticker, screen_watchlist
 
 logger = logging.getLogger("bot")
@@ -43,18 +51,18 @@ async def _guard(update: Update) -> bool:
     return False
 
 
-def _analysis_for(rows: list[dict]) -> str:
-    if not rows:
-        return "<i>Tidak ada data untuk dianalisis.</i>"
+def _analysis_for(
+    rows: list[dict], ihsg_news: list[dict[str, str]] | None = None
+) -> str:
     if not gemini_configured():
-        return fallback_html(rows, "GEMINI_API_KEY tidak tersedia")
+        return fallback_html(rows, "GEMINI_API_KEY tidak tersedia", ihsg_news=ihsg_news)
     try:
-        return analyze_candidates(rows)
+        return analyze_candidates(rows, ihsg_news=ihsg_news)
     except GeminiUnavailable as exc:
-        return fallback_html(rows, str(exc))
+        return fallback_html(rows, str(exc), ihsg_news=ihsg_news)
     except Exception as exc:  # noqa: BLE001
         logger.error("Gemini gagal: %s", exc)
-        return fallback_html(rows, f"Gemini gagal: {exc}")
+        return fallback_html(rows, f"Gemini gagal: {exc}", ihsg_news=ihsg_news)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -68,10 +76,10 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     text = (
         "<b>IDX AI Screener Bot</b>\n"
-        "/analisa &lt;KODE&gt; — indikator + analisis satu saham\n"
+        "/analisa &lt;KODE&gt; — indikator + berita + analisis satu saham\n"
         "/scan — pindai watchlist\n"
-        "/watchlist — tampilkan daftar pantau\n"
-        "/add &lt;KODE&gt; — tambah kode (divalidasi ke yfinance)\n"
+        "/watchlist — tampilkan daftar pantau per kategori\n"
+        "/add &lt;KODE&gt; [bluechip|midcap] — tambah kode (default midcap)\n"
         "/remove &lt;KODE&gt; — hapus kode\n"
         "/help — bantuan ini"
     )
@@ -91,7 +99,9 @@ async def cmd_analisa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     except Exception as exc:  # noqa: BLE001
         await update.message.reply_text(f"Gagal menganalisis {ticker}: {exc}")
         return
-    text = _analysis_for([snapshot])
+    ihsg_news = fetch_ihsg_news()
+    snapshot = attach_news([snapshot])[0]
+    text = _analysis_for([snapshot], ihsg_news=ihsg_news)
     await update.message.reply_html(text)
 
 
@@ -100,15 +110,15 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.message.reply_text("Memindai watchlist...")
     result = screen_watchlist()
-    selected = result["selected"]
+    selected = attach_news(result["selected"])
+    ihsg_news = fetch_ihsg_news()
     summary = (
         f"Dipindai {len(result['analyzed'])} ticker, "
         f"{len(result['candidates'])} lolos filter, "
         f"{len(selected)} dikirim ke analis."
     )
     await update.message.reply_text(summary)
-    if selected:
-        await update.message.reply_html(_analysis_for(selected))
+    await update.message.reply_html(_analysis_for(selected, ihsg_news=ihsg_news))
     if result["failed"]:
         failed = ", ".join(item["ticker"] for item in result["failed"])
         await update.message.reply_text(f"Gagal diunduh: {failed}")
@@ -117,29 +127,45 @@ async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await _guard(update):
         return
-    tickers = load_watchlist()
-    body = ", ".join(tickers) if tickers else "(kosong)"
-    await update.message.reply_html(f"<b>Watchlist</b> ({len(tickers)})\n<code>{body}</code>")
+    groups = load_watchlist_groups()
+    blue = groups[WATCHLIST_BLUECHIP_KEY]
+    mid = groups[WATCHLIST_MIDCAP_KEY]
+    total = len(blue) + len(mid)
+    text = (
+        f"<b>Watchlist</b> ({total})\n"
+        f"<b>liquid_bluechip</b> ({len(blue)})\n"
+        f"<code>{', '.join(blue) if blue else '(kosong)'}</code>\n"
+        f"<b>midcap_aggressive</b> ({len(mid)})\n"
+        f"<code>{', '.join(mid) if mid else '(kosong)'}</code>"
+    )
+    await update.message.reply_html(text)
 
 
 async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await _guard(update):
         return
     if not context.args:
-        await update.message.reply_text("Pakai: /add BBCA")
+        await update.message.reply_text("Pakai: /add BBCA bluechip")
         return
     ticker = normalize_ticker(context.args[0])
+    category = parse_watchlist_category(
+        context.args[1] if len(context.args) > 1 else "midcap"
+    )
     await update.message.reply_text(f"Memvalidasi {ticker}...")
     if not ticker_exists(ticker):
         await update.message.reply_text(f"{ticker} tidak ditemukan di yfinance.")
         return
-    tickers = load_watchlist()
-    if ticker in tickers:
+    groups = load_watchlist_groups()
+    existing = groups[WATCHLIST_BLUECHIP_KEY] + groups[WATCHLIST_MIDCAP_KEY]
+    if ticker in existing and ticker_category(ticker) == category:
         await update.message.reply_text(f"{ticker} sudah ada di watchlist.")
         return
-    tickers.append(ticker)
-    save_watchlist(tickers)
-    await update.message.reply_text(f"{ticker} ditambahkan. Total {len(tickers)}.")
+    groups = add_watchlist_ticker(ticker, category=category)
+    label = "bluechip" if category == CATEGORY_BLUECHIP else "midcap"
+    total = len(groups[WATCHLIST_BLUECHIP_KEY]) + len(groups[WATCHLIST_MIDCAP_KEY])
+    await update.message.reply_text(
+        f"{ticker} ditambahkan sebagai {label}. Total {total}."
+    )
 
 
 async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -149,13 +175,14 @@ async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await update.message.reply_text("Pakai: /remove BBCA")
         return
     ticker = normalize_ticker(context.args[0])
-    tickers = load_watchlist()
-    if ticker not in tickers:
+    groups = load_watchlist_groups()
+    existing = groups[WATCHLIST_BLUECHIP_KEY] + groups[WATCHLIST_MIDCAP_KEY]
+    if ticker not in existing:
         await update.message.reply_text(f"{ticker} tidak ada di watchlist.")
         return
-    tickers = [item for item in tickers if item != ticker]
-    save_watchlist(tickers)
-    await update.message.reply_text(f"{ticker} dihapus. Total {len(tickers)}.")
+    groups = remove_watchlist_ticker(ticker)
+    total = len(groups[WATCHLIST_BLUECHIP_KEY]) + len(groups[WATCHLIST_MIDCAP_KEY])
+    await update.message.reply_text(f"{ticker} dihapus. Total {total}.")
 
 
 def main() -> int:

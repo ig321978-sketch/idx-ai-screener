@@ -190,10 +190,13 @@ def _safe_float(value: Any) -> float | None:
     return number
 
 
-def compute_indicators(df: pd.DataFrame, ticker: str) -> dict[str, Any]:
+def compute_indicators(
+    df: pd.DataFrame, ticker: str, category: str | None = None
+) -> dict[str, Any]:
     """Return the latest indicator snapshot for one ticker.
 
     high_20d / low_20d use the last 20 completed bars including the latest bar.
+    tx_value_idr is close * volume; tx_value_bn is that value in billions, 2 d.p.
     """
     if df is None or df.empty:
         raise ValueError(f"{ticker}: data kosong")
@@ -285,8 +288,12 @@ def compute_indicators(df: pd.DataFrame, ticker: str) -> dict[str, Any]:
         last_close, last_ma10, last_ma20, prev_ma10, prev_ma20
     )
 
+    tx_value_idr = float(last_close) * float(last_volume)
+    tx_value_bn = round(tx_value_idr / 1_000_000_000, 2)
+
     return {
         "ticker": ticker,
+        "category": category or "MIDCAP_AGGRESSIVE",
         "date": date_str,
         "open": last_open,
         "high": last_high,
@@ -306,6 +313,8 @@ def compute_indicators(df: pd.DataFrame, ticker: str) -> dict[str, Any]:
         "volume": last_volume,
         "vol_ma20": last_vol_ma,
         "vol_ratio": vol_ratio,
+        "tx_value_idr": tx_value_idr,
+        "tx_value_bn": tx_value_bn,
         "high_20d": high_20d,
         "low_20d": low_20d,
         "upper_shadow_ratio": upper_shadow_ratio(

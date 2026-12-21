@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from src.ai_analyst import recommend_action
 from src.config import SUPABASE_KEY, SUPABASE_URL, supabase_configured
 
 logger = logging.getLogger(__name__)
@@ -17,7 +18,7 @@ def _client():
 
 
 def log_signals(rows: list[dict[str, Any]], ai_summary: str | None = None) -> int:
-    """Upsert one row per ticker + signal_date. No-op if Supabase is unset."""
+    """Upsert one row per signal_date + ticker. No-op if Supabase is unset."""
     if not supabase_configured():
         logger.info("Supabase tidak dikonfigurasi; lewati pencatatan")
         return 0
@@ -26,10 +27,12 @@ def log_signals(rows: list[dict[str, Any]], ai_summary: str | None = None) -> in
 
     payload = []
     for row in rows:
+        recommendation, _reason = recommend_action(row)
         payload.append(
             {
                 "signal_date": row.get("date"),
                 "ticker": row.get("ticker"),
+                "category": row.get("category"),
                 "tier": row.get("tier"),
                 "close_price": row.get("close"),
                 "ma10": row.get("ma10"),
@@ -37,6 +40,8 @@ def log_signals(rows: list[dict[str, Any]], ai_summary: str | None = None) -> in
                 "sar_value": row.get("sar_value"),
                 "rsi14": row.get("rsi14"),
                 "vol_ratio": row.get("vol_ratio"),
+                "tx_value_bn": row.get("tx_value_bn"),
+                "ai_recommendation": recommendation,
                 "ai_summary": ai_summary,
             }
         )
@@ -44,7 +49,7 @@ def log_signals(rows: list[dict[str, Any]], ai_summary: str | None = None) -> in
     try:
         client = _client()
         client.table("stock_signals").upsert(
-            payload, on_conflict="ticker,signal_date"
+            payload, on_conflict="signal_date,ticker"
         ).execute()
         logger.info("Upsert %s baris ke stock_signals", len(payload))
         return len(payload)

@@ -1,57 +1,78 @@
-"""Gemini technical analyst using the official google-genai SDK."""
+"""Gemini technical + sentiment analyst using the official google-genai SDK."""
 
 from __future__ import annotations
 
 import html
 import logging
+import re
 from typing import Any
 
-from src.config import GEMINI_API_KEY, GEMINI_MODEL, gemini_configured
+from src.config import (
+    CATEGORY_BLUECHIP,
+    CATEGORY_MIDCAP,
+    GEMINI_API_KEY,
+    GEMINI_MODEL,
+    category_label,
+    gemini_configured,
+)
 from src.telegram_notifier import sanitize_telegram_html
 
 logger = logging.getLogger(__name__)
 
-ACTION_BELI = "Beli"
-ACTION_TUNGGU = "Tunggu"
-ACTION_LEWATI = "Lewati"
-ACTION_LABELS = (ACTION_BELI, ACTION_TUNGGU, ACTION_LEWATI)
+REC_BUY_CLOSE = "BUY ON CLOSE"
+REC_BUY_WEAKNESS = "BUY ON WEAKNESS"
+REC_WAIT = "WAIT & SEE"
+REC_AVOID = "HINDARI"
+RECOMMENDATIONS = (REC_BUY_CLOSE, REC_BUY_WEAKNESS, REC_WAIT, REC_AVOID)
+
+SENTIMENT_POS = "Positif"
+SENTIMENT_NEU = "Netral"
+SENTIMENT_NEG = "Negatif"
+NO_NEWS_SENTENCE = (
+    "Tidak ada berita relevan dari Google News dalam 5 hari terakhir."
+)
 
 FLAG_NEEDS_VOLUME = "NEEDS_VOLUME_CONFIRMATION"
-VOL_CONFIRMATION = 1.2
+FLAG_LOW_LIQUIDITY = "LOW_LIQUIDITY"
 TIER_1 = 1
 TIER_2 = 2
 MA_BEARISH = "BEARISH"
 MA_CONSOLIDATION = "CONSOLIDATION"
 
+NEGATIVE_NEWS_RE = re.compile(
+    r"suspensi|suspension|suspend|delisting|pailit|gagal bayar|default|"
+    r"gugatan|lawsuit|somasi|pkpu|rugi besar|kerugian besar",
+    re.IGNORECASE,
+)
+
 SYSTEM_INSTRUCTION = """
-Anda adalah analis teknikal BEI yang objektif dan disiplin risiko.
+Anda adalah analis teknikal dan sentimen BEI yang objektif dan disiplin risiko.
 Jangan memakai bahasa hype. Pahami fraksi harga IDX dan likuiditas saham.
-Gunakan hanya data yang diberikan. Jangan mengarang angka atau harga.
+Gunakan hanya data yang diberikan. Jangan mengarang angka, harga, atau berita.
 Keluarkan HTML Telegram saja: <b>, <i>, dan <code>. Jangan pakai Markdown.
 Jangan pakai tag lain seperti <br>, <p>, <ul>, <li>, <div>, atau tag kosong <>.
 Jangan tulis karakter <, >, atau & secara mentah di luar tag. Untuk perbandingan
 tulis kata "di bawah" atau "di atas", misalnya "vol ratio di bawah 1.2",
 bukan "vol ratio < 1.2".
-Setiap bagian kandidat HARUS diawali tepat dengan satu label aksi:
-<b>Beli</b>, <b>Tunggu</b>, atau <b>Lewati</b>, lalu alasan singkat.
-Aturan label mengikuti indikator yang diberikan:
-- Tier 1 dengan konfirmasi volume (vol_ratio minimal 1.2) boleh Beli jika SAR
-  bullish dan harga di atas MA10 serta MA20.
-- Tier 2 atau flag NEEDS_VOLUME_CONFIRMATION harus Tunggu, kecuali data jelas
-  menunjukkan struktur lemah atau saling bertentangan.
-- Struktur lemah atau saling bertentangan (SAR tidak bullish, harga tidak di atas
-  MA10 dan MA20, status MA BEARISH atau CONSOLIDATION, atau sinyal yang saling
-  menolak) harus Lewati.
-Ikuti Label acuan pada data kandidat, kecuali angka yang diberikan jelas
-menuntut label lain menurut aturan di atas.
-Setelah label, untuk setiap kandidat tulis:
-1. Ticker, close, % perubahan, tier sinyal
-2. Bacaan singkat SAR, MA10/MA20, RSI, volume
-3. Rencana trading: entry (buy on breakout atau buy on weakness dekat MA),
-   resistansi terdekat sebagai TP, stop ketat dari SAR atau MA20, perkiraan R:R
-4. Catatan risiko jika vol_ratio di bawah 1.2, RSI mendekati 70, atau upper_shadow_ratio tinggi
-Akhiri dengan catatan bahwa keputusan final tetap perlu cek Bid-Offer dan
-Broker Summary di Stockbit.
+
+Struktur laporan Telegram HTML:
+1. Sentimen IHSG dalam 1-2 kalimat, berdasarkan berita IHSG yang diberikan.
+2. Setiap kandidat:
+   - nomor, ticker, [BLUE-CHIP] atau [LAPIS 2 - AGRESIF], close, % perubahan, tier
+   - rekomendasi tepat salah satu: BUY ON CLOSE, BUY ON WEAKNESS, WAIT & SEE, HINDARI
+   - sentimen berita: Positif, Netral, atau Negatif. Jika tidak ada berita, tulis
+     persis: Tidak ada berita relevan dari Google News dalam 5 hari terakhir.
+   - bacaan teknikal termasuk vol_ratio dan tx_value_bn
+   - rencana trading: entry, TP1/TP2, stop dari SAR atau MA20, perkiraan R:R
+   - catatan risiko jika volume tipis, upper shadow panjang, atau LOW_LIQUIDITY.
+     Untuk midcap agresif, sarankan ukuran posisi lebih kecil.
+3. Berita negatif kuat (suspensi, rugi besar, gagal bayar, gugatan) HARUS
+   menurunkan rekomendasi ke WAIT & SEE atau HINDARI meskipun teknikal bullish.
+4. Tutup dengan catatan cek Bid-Offer dan Broker Summary di Stockbit sebelum
+   15:50 WIB pre-close.
+
+Jika tidak ada kandidat, tetap tulis sentimen IHSG dan nyatakan tidak ada
+sinyal valid hari ini.
 """.strip()
 
 
@@ -92,6 +113,31 @@ def _flags(row: dict[str, Any]) -> list[str]:
     return [str(item) for item in flags]
 
 
+def _news_items(row: dict[str, Any]) -> list[dict[str, str]]:
+    news = row.get("news") or []
+    if not isinstance(news, list):
+        return []
+    cleaned: list[dict[str, str]] = []
+    for item in news:
+        if isinstance(item, dict):
+            cleaned.append(
+                {
+                    "title": str(item.get("title") or ""),
+                    "source": str(item.get("source") or ""),
+                    "pubDate": str(item.get("pubDate") or ""),
+                }
+            )
+    return cleaned
+
+
+def has_strong_negative_news(row: dict[str, Any]) -> bool:
+    for item in _news_items(row):
+        blob = f"{item.get('title', '')} {item.get('source', '')}"
+        if NEGATIVE_NEWS_RE.search(blob):
+            return True
+    return False
+
+
 def _weak_or_conflicting_reason(row: dict[str, Any]) -> str | None:
     """Return a skip reason when SAR, MA, or price structure is weak or mixed."""
     sar_bullish = bool(row.get("sar_bullish"))
@@ -124,46 +170,84 @@ def _weak_or_conflicting_reason(row: dict[str, Any]) -> str | None:
 
 
 def recommend_action(row: dict[str, Any]) -> tuple[str, str]:
-    """Map supplied indicators to Beli, Tunggu, or Lewati plus a short reason.
+    """Map supplied indicators and news to a recommendation plus a short reason.
 
     Uses only fields already on the candidate row. Does not invent prices.
     """
+    if has_strong_negative_news(row):
+        return REC_AVOID, "berita negatif kuat; downgrade meski teknikal mendukung"
+
     conflict = _weak_or_conflicting_reason(row)
     if conflict:
-        return ACTION_LEWATI, conflict
+        return REC_AVOID, conflict
 
     flags = _flags(row)
     tier = _as_tier(row.get("tier"))
     vol_ratio = _as_float(row.get("vol_ratio"))
     vol_text = _fmt(vol_ratio) if vol_ratio is not None else "n/a"
+    category = str(row.get("category") or CATEGORY_MIDCAP)
+    vol_min = 1.2 if category == CATEGORY_BLUECHIP else 1.5
     needs_volume = FLAG_NEEDS_VOLUME in flags or (
-        vol_ratio is not None and vol_ratio < VOL_CONFIRMATION
+        vol_ratio is not None and vol_ratio < vol_min
     )
+    upper_shadow = _as_float(row.get("upper_shadow_ratio")) or 0.0
+    low_liquidity = FLAG_LOW_LIQUIDITY in flags or bool(row.get("low_liquidity"))
 
-    if tier == TIER_2 or FLAG_NEEDS_VOLUME in flags or needs_volume:
-        if FLAG_NEEDS_VOLUME in flags or (vol_ratio is not None and vol_ratio < VOL_CONFIRMATION):
-            return (
-                ACTION_TUNGGU,
-                f"volume belum konfirmasi (vol_ratio {vol_text} di bawah 1.2)",
-            )
-        return ACTION_TUNGGU, "Tier 2, tunggu konfirmasi lanjutan"
+    if low_liquidity:
+        return REC_WAIT, "likuiditas di bawah ambang; tunggu konfirmasi"
 
-    volume_confirmed = vol_ratio is not None and vol_ratio >= VOL_CONFIRMATION
-    if volume_confirmed and (tier == TIER_1 or tier is None):
+    if tier == TIER_2 or needs_volume:
+        return (
+            REC_WAIT,
+            f"volume belum konfirmasi (vol_ratio {vol_text})",
+        )
+
+    if upper_shadow >= 0.45:
+        return REC_BUY_WEAKNESS, "upper shadow panjang; lebih aman beli saat pelemahan"
+
+    close = _as_float(row.get("close"))
+    ma10 = _as_float(row.get("ma10"))
+    if close is not None and ma10 is not None and close > ma10 * 1.04:
+        return REC_BUY_WEAKNESS, "harga sudah menjauh dari MA10; tunggu pullback"
+
+    if tier == TIER_1 or tier is None:
         setup = "Tier 1" if tier == TIER_1 else "setup kuat"
         return (
-            ACTION_BELI,
+            REC_BUY_CLOSE,
             f"{setup} dengan konfirmasi volume (vol_ratio {vol_text})",
         )
 
-    return ACTION_LEWATI, "struktur atau tier tidak mendukung aksi beli"
+    return REC_WAIT, "struktur atau tier belum mendukung aksi beli"
+
+
+def news_sentiment_fallback(row: dict[str, Any]) -> str:
+    items = _news_items(row)
+    if not items:
+        return NO_NEWS_SENTENCE
+    if has_strong_negative_news(row):
+        return SENTIMENT_NEG
+    return SENTIMENT_NEU
+
+
+def _news_block(items: list[dict[str, str]]) -> str:
+    if not items:
+        return NO_NEWS_SENTENCE
+    lines = []
+    for item in items:
+        lines.append(
+            f"- {item.get('title') or '-'} | {item.get('source') or '-'} | "
+            f"{item.get('pubDate') or '-'}"
+        )
+    return "\n".join(lines)
 
 
 def candidate_block(row: dict[str, Any]) -> str:
     flags = ", ".join(_flags(row)) or "-"
     label, reason = recommend_action(row)
+    category = str(row.get("category") or CATEGORY_MIDCAP)
     return (
         f"Ticker: {row.get('ticker')}\n"
+        f"Kategori: {category} {category_label(category)}\n"
         f"Tanggal: {row.get('date')}\n"
         f"Close: {_fmt(row.get('close'))} ({_fmt(row.get('pct_change'))}%)\n"
         f"Tier: {row.get('tier') or 'N/A'} | Flags: {flags}\n"
@@ -172,30 +256,40 @@ def candidate_block(row: dict[str, Any]) -> str:
         f"SAR: {_fmt(row.get('sar_value'))} | SAR bullish: {row.get('sar_bullish')} | "
         f"SAR baru flip: {row.get('sar_just_flipped')}\n"
         f"RSI14: {_fmt(row.get('rsi14'))} | Vol ratio: {_fmt(row.get('vol_ratio'))}\n"
+        f"Nilai transaksi: {_fmt(row.get('tx_value_bn'))} miliar IDR\n"
         f"High 20d: {_fmt(row.get('high_20d'))} | Low 20d: {_fmt(row.get('low_20d'))}\n"
         f"Upper shadow ratio: {_fmt(row.get('upper_shadow_ratio'), 3)}\n"
         f"Score: {_fmt(row.get('score'))}\n"
-        f"Label acuan: {label} — {reason}"
+        f"Rekomendasi acuan: {label} — {reason}\n"
+        f"Berita 5 hari:\n{_news_block(_news_items(row))}"
     )
 
 
-def build_prompt(candidates: list[dict[str, Any]]) -> str:
+def build_prompt(
+    candidates: list[dict[str, Any]],
+    ihsg_news: list[dict[str, str]] | None = None,
+) -> str:
+    ihsg_block = _news_block(ihsg_news or [])
+    if not candidates:
+        return (
+            "Tidak ada kandidat yang lolos filter hari ini.\n"
+            "Tulis sentimen IHSG 1-2 kalimat dari berita berikut, lalu nyatakan "
+            "tidak ada sinyal valid hari ini.\n\n"
+            f"Berita IHSG:\n{ihsg_block}"
+        )
     blocks = "\n\n".join(candidate_block(row) for row in candidates)
     return (
-        "Analisis kandidat saham IDX berikut. Gunakan angka yang diberikan. "
-        "Jangan mengarang harga.\n"
-        "Setiap bagian kandidat harus diawali tepat dengan satu label aksi: "
-        "Beli, Tunggu, atau Lewati, plus alasan singkat. "
-        "Tier 1 dengan konfirmasi volume boleh Beli. "
-        "Tier 2 atau NEEDS_VOLUME_CONFIRMATION harus Tunggu kecuali data jelas "
-        "bertentangan. Struktur lemah atau saling bertentangan harus Lewati.\n\n"
+        "Analisis IHSG dan kandidat saham IDX berikut. Gunakan angka dan berita "
+        "yang diberikan. Jangan mengarang harga atau judul berita.\n"
+        "Setiap kandidat harus memakai tepat satu rekomendasi: "
+        "BUY ON CLOSE, BUY ON WEAKNESS, WAIT & SEE, atau HINDARI.\n"
+        "Berita negatif kuat harus menurunkan rekomendasi ke WAIT & SEE atau HINDARI.\n\n"
+        f"Berita IHSG:\n{ihsg_block}\n\n"
         f"{blocks}"
     )
 
 
-def analyze_candidates(candidates: list[dict[str, Any]]) -> str:
-    if not candidates:
-        return "<i>Tidak ada kandidat untuk dianalisis.</i>"
+def _generate(prompt: str) -> str:
     if not gemini_configured():
         raise GeminiUnavailable("GEMINI_API_KEY tidak diset")
 
@@ -203,8 +297,7 @@ def analyze_candidates(candidates: list[dict[str, Any]]) -> str:
     from google.genai import types
 
     client = genai.Client(api_key=GEMINI_API_KEY)
-    prompt = build_prompt(candidates)
-    logger.info("Memanggil Gemini %s untuk %s kandidat", GEMINI_MODEL, len(candidates))
+    logger.info("Memanggil Gemini %s", GEMINI_MODEL)
     response = client.models.generate_content(
         model=GEMINI_MODEL,
         contents=prompt,
@@ -219,24 +312,99 @@ def analyze_candidates(candidates: list[dict[str, Any]]) -> str:
     return sanitize_telegram_html(text)
 
 
-def fallback_html(candidates: list[dict[str, Any]], reason: str) -> str:
+def analyze_candidates(
+    candidates: list[dict[str, Any]],
+    ihsg_news: list[dict[str, str]] | None = None,
+) -> str:
+    if not gemini_configured():
+        raise GeminiUnavailable("GEMINI_API_KEY tidak diset")
+    prompt = build_prompt(candidates, ihsg_news=ihsg_news)
+    logger.info(
+        "Memanggil Gemini %s untuk %s kandidat", GEMINI_MODEL, len(candidates)
+    )
+    return _generate(prompt)
+
+
+def _ihsg_fallback_lines(ihsg_news: list[dict[str, str]] | None) -> list[str]:
+    lines = ["<b>Sentimen IHSG</b>"]
+    items = ihsg_news or []
+    if not items:
+        lines.append("<i>Tidak ada berita IHSG dari Google News.</i>")
+        return lines
+    for item in items:
+        title = html.escape(str(item.get("title") or ""))
+        source = html.escape(str(item.get("source") or "-"))
+        lines.append(f"• {title} <i>({source})</i>")
+    return lines
+
+
+def fallback_html(
+    candidates: list[dict[str, Any]],
+    reason: str,
+    ihsg_news: list[dict[str, str]] | None = None,
+) -> str:
     lines = [
+        "<b>IDX AI Screener</b>",
         "<b>Analisis AI dilewati</b>",
         f"<i>{html.escape(reason)}</i>",
         "",
     ]
-    for row in candidates:
-        ticker = html.escape(str(row.get("ticker")))
-        label, action_reason = recommend_action(row)
-        lines.append(f"<b>{html.escape(label)}</b> — {html.escape(action_reason)}")
-        lines.append(
-            f"<b>{ticker}</b> close <code>{_fmt(row.get('close'))}</code> "
-            f"RSI <code>{_fmt(row.get('rsi14'))}</code> "
-            f"SAR <code>{_fmt(row.get('sar_value'))}</code> "
-            f"vol_ratio <code>{_fmt(row.get('vol_ratio'))}</code>"
-        )
+    lines.extend(_ihsg_fallback_lines(ihsg_news))
+    lines.append("")
+
+    if not candidates:
+        lines.append("<b>Tidak ada sinyal valid hari ini.</b>")
         lines.append("")
+        lines.append(
+            "<i>Cek Bid-Offer dan Broker Summary di Stockbit sebelum 15:50 WIB pre-close.</i>"
+        )
+        return sanitize_telegram_html("\n".join(lines))
+
+    for index, row in enumerate(candidates, start=1):
+        ticker = html.escape(str(row.get("ticker")))
+        category = str(row.get("category") or CATEGORY_MIDCAP)
+        rec, rec_reason = recommend_action(row)
+        sentiment = news_sentiment_fallback(row)
+        flags = _flags(row)
+        lines.append(
+            f"<b>{index}. {ticker}</b> {html.escape(category_label(category))} "
+            f"close <code>{_fmt(row.get('close'))}</code> "
+            f"(<code>{_fmt(row.get('pct_change'))}%</code>) "
+            f"Tier <code>{row.get('tier') or 'N/A'}</code>"
+        )
+        lines.append(f"<b>{html.escape(rec)}</b> — {html.escape(rec_reason)}")
+        lines.append(f"Sentimen berita: {html.escape(sentiment)}")
+        if _news_items(row) and sentiment != NO_NEWS_SENTENCE:
+            for item in _news_items(row):
+                title = html.escape(str(item.get("title") or ""))
+                source = html.escape(str(item.get("source") or "-"))
+                lines.append(f"• {title} <i>({source})</i>")
+        lines.append(
+            f"Teknikal: RSI <code>{_fmt(row.get('rsi14'))}</code> "
+            f"SAR <code>{_fmt(row.get('sar_value'))}</code> "
+            f"vol_ratio <code>{_fmt(row.get('vol_ratio'))}</code> "
+            f"tx_value_bn <code>{_fmt(row.get('tx_value_bn'))}</code>"
+        )
+        stop = row.get("sar_value") if row.get("sar_bullish") else row.get("ma20")
+        lines.append(
+            f"Rencana: entry dekat close/MA10 <code>{_fmt(row.get('ma10'))}</code>, "
+            f"TP1 <code>{_fmt(row.get('high_20d'))}</code>, "
+            f"stop SAR/MA20 <code>{_fmt(stop)}</code>."
+        )
+        risk_notes: list[str] = []
+        if FLAG_NEEDS_VOLUME in flags:
+            risk_notes.append("volume tipis / belum konfirmasi")
+        if (_as_float(row.get("upper_shadow_ratio")) or 0) >= 0.45:
+            risk_notes.append("upper shadow panjang")
+        if FLAG_LOW_LIQUIDITY in flags or row.get("low_liquidity"):
+            risk_notes.append("LOW_LIQUIDITY")
+        if category == CATEGORY_MIDCAP:
+            risk_notes.append("midcap: pakai ukuran posisi lebih kecil")
+        if risk_notes:
+            lines.append("Risiko: " + html.escape("; ".join(risk_notes)))
+        lines.append("")
+
     lines.append(
-        "<i>Keputusan final tetap perlu cek Bid-Offer dan Broker Summary di Stockbit.</i>"
+        "<i>Cek Bid-Offer dan Broker Summary di Stockbit sebelum 15:50 WIB pre-close.</i>"
     )
     return sanitize_telegram_html("\n".join(lines))
