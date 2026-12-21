@@ -113,7 +113,11 @@ def handle_single(ticker: str, dry_run: bool) -> int:
     analysis, _gemini_ran = run_ai([snapshot], dry_run=dry_run)
 
     if not dry_run:
-        send_html(analysis if analysis.startswith("<") else f"<pre>{analysis}</pre>")
+        payload = analysis if analysis.startswith("<") else f"<pre>{analysis}</pre>"
+        if not send_html(payload):
+            logger.error("Pengiriman Telegram gagal")
+            log_signals([snapshot], ai_summary=analysis)
+            return 1
         log_signals([snapshot], ai_summary=analysis)
     return 0
 
@@ -136,11 +140,17 @@ def handle_scan(dry_run: bool) -> int:
 
     analysis, _gemini_ran = run_ai(result["selected"], dry_run=dry_run)
 
+    send_failed = False
     if not dry_run:
         header = "<b>IDX AI Screener</b>\n"
-        send_html(header + (analysis if analysis.startswith("<") else analysis))
+        payload = header + (analysis if analysis.startswith("<") else analysis)
+        if not send_html(payload):
+            logger.error("Pengiriman Telegram gagal")
+            send_failed = True
         log_signals(result["selected"], ai_summary=analysis)
 
+    if send_failed:
+        return 1
     if not result["analyzed"] and result["failed"]:
         return 1
     return 0
