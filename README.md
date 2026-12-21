@@ -52,7 +52,7 @@ Workflow `.github/workflows/idx_screener.yml` memakai Python 3.11, memasang `req
 Jadwal (hari bursa Senin–Jumat):
 
 - `45 4 * * 1-5` = 11:45 WIB, sebelum tutup sesi 1
-- `40 8 * * 1-5` = 15:40 WIB, sebelum tutup sesi 2
+- `30 8 * * 1-5` = 15:30 WIB, sebelum tutup sesi 2
 - `workflow_dispatch` untuk jalan manual
 
 ## Menjalankan CLI
