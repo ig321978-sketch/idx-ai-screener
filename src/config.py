@@ -22,8 +22,9 @@ SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
 
 # gemini-2.5-flash returned 404 for this user's key (no longer available to new
-# users). gemini-3.5-flash-lite already works in production.
-GEMINI_MODEL = "gemini-3.5-flash-lite"
+# users). gemini-3.5-flash-lite already works in production. Empty env (unset
+# or blank GitHub secret) falls back to that default.
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 YFINANCE_PERIOD = "6mo"
 YFINANCE_INTERVAL = "1d"
 REQUEST_SLEEP_SECONDS = 0.3
