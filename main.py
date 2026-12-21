@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""CLI for the IDX AI stock screener."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from typing import Any
+
+from src.ai_analyst import GeminiUnavailable, analyze_candidates, fallback_html
+from src.config import gemini_configured, load_watchlist, normalize_ticker, setup_logging
+from src.db_logger import log_signals
+from src.screener import analyze_ticker, screen_watchlist
+from src.telegram_notifier import send_html
+
+logger = logging.getLogger("main")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Screener saham IDX + analis Gemini + notifikasi Telegram"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Cetak hasil ke terminal; jangan kirim Telegram atau tulis database",
+    )
+    parser.add_argument(
+        "--ticker",
+        type=str,
+        help="Analisis satu kode saham dan lewati filter screener",
+    )
+    return parser.parse_args(argv)
+
+
+def format_indicator_table(row: dict[str, Any]) -> str:
+    flags = ", ".join(row.get("flags") or []) or "-"
+    lines = [
+        f"=== {row['ticker']} ===",
+        f"date              : {row['date']}",
+        f"open              : {row['open']:.4f}",
+        f"high              : {row['high']:.4f}",
+        f"low               : {row['low']:.4f}",
+        f"close             : {row['close']:.4f}",
+        f"pct_change        : {row['pct_change']:.4f}",
+        f"ma10              : {row['ma10']:.4f}",
+        f"ma20              : {row['ma20']:.4f}",
+        f"ma10_prev         : {row['ma10_prev']:.4f}",
+        f"ma20_prev         : {row['ma20_prev']:.4f}",
+        f"ma_status         : {row['ma_status']}",
+        f"sar_value         : {row['sar_value']:.4f}",
+        f"sar_bullish       : {row['sar_bullish']}",
+        f"sar_just_flipped  : {row['sar_just_flipped']}",
+        f"rsi14             : {row['rsi14']:.4f}",
+        f"rsi_prev          : {row['rsi_prev']:.4f}",
+        f"volume            : {row['volume']:.0f}",
+        f"vol_ma20          : {row['vol_ma20']:.2f}",
+        f"vol_ratio         : {row['vol_ratio']:.4f}",
+        f"high_20d          : {row['high_20d']:.4f}",
+        f"low_20d           : {row['low_20d']:.4f}",
+        f"upper_shadow_ratio: {row['upper_shadow_ratio']:.4f}",
+        f"tier              : {row.get('tier')}",
+        f"flags             : {flags}",
+        f"score             : {row.get('score', 0):.4f}",
+    ]
+    return "\n".join(lines)
+
+
+def run_ai(candidates: list[dict[str, Any]], dry_run: bool) -> tuple[str, bool]:
+    """Return (html_or_text, gemini_ran)."""
+    if not candidates:
+        note = "Tidak ada kandidat yang lolos filter."
+        print(note)
+        return note, False
+
+    if not gemini_configured():
+        reason = "GEMINI_API_KEY tidak tersedia; analisis AI dilewati."
+        print(reason)
+        logger.warning(reason)
+        return fallback_html(candidates, reason), False
+
+    try:
+        text = analyze_candidates(candidates)
+        print("\n--- Analisis Gemini ---")
+        print(text)
+        return text, True
+    except GeminiUnavailable as exc:
+        reason = str(exc)
+        print(f"Analisis AI dilewati: {reason}")
+        if dry_run:
+            return fallback_html(candidates, reason), False
+        raise
+    except Exception as exc:  # noqa: BLE001
+        reason = f"Gemini gagal: {exc}"
+        logger.error(reason)
+        print(reason)
+        if dry_run:
+            return fallback_html(candidates, reason), False
+        raise
+
+
+def handle_single(ticker: str, dry_run: bool) -> int:
+    code = normalize_ticker(ticker)
+    try:
+        snapshot = analyze_ticker(code)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Gagal mengambil/menghitung %s: %s", code, exc)
+        print(f"Gagal menganalisis {code}: {exc}")
+        return 1
+
+    print(format_indicator_table(snapshot))
+    analysis, _gemini_ran = run_ai([snapshot], dry_run=dry_run)
+
+    if not dry_run:
+        send_html(analysis if analysis.startswith("<") else f"<pre>{analysis}</pre>")
+        log_signals([snapshot], ai_summary=analysis)
+    return 0
+
+
+def handle_scan(dry_run: bool) -> int:
+    watchlist = load_watchlist()
+    logger.info("Memindai %s ticker", len(watchlist))
+    result = screen_watchlist(watchlist)
+
+    print(f"Dipindai: {len(result['analyzed'])} | Gagal: {len(result['failed'])}")
+    if result["failed"]:
+        print("Ticker gagal:")
+        for item in result["failed"]:
+            print(f"  - {item['ticker']}: {item['error']}")
+
+    print(f"Kandidat lolos filter: {len(result['candidates'])}")
+    for row in result["selected"]:
+        print()
+        print(format_indicator_table(row))
+
+    analysis, _gemini_ran = run_ai(result["selected"], dry_run=dry_run)
+
+    if not dry_run:
+        header = "<b>IDX AI Screener</b>\n"
+        send_html(header + (analysis if analysis.startswith("<") else analysis))
+        log_signals(result["selected"], ai_summary=analysis)
+
+    if not result["analyzed"] and result["failed"]:
+        return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    setup_logging()
+    args = parse_args(argv)
+    try:
+        if args.ticker:
+            return handle_single(args.ticker, dry_run=args.dry_run)
+        return handle_scan(dry_run=args.dry_run)
+    except KeyboardInterrupt:
+        logger.info("Dihentikan pengguna")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
