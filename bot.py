@@ -27,7 +27,15 @@ from src.config import (
     ticker_category,
 )
 from src.data_fetcher import ticker_exists
+from src.exit_monitor import run_exit_monitor
 from src.news_fetcher import attach_news, fetch_ihsg_news
+from src.portfolio_manager import (
+    close_position,
+    format_portfolio_html,
+    open_buy,
+    open_positions,
+    update_stop,
+)
 from src.screener import analyze_ticker, screen_watchlist
 
 logger = logging.getLogger("bot")
@@ -86,6 +94,10 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/watchlist — tampilkan daftar pantau per kategori\n"
         "/add &lt;KODE&gt; [bluechip|midcap] — tambah kode (default midcap)\n"
         "/remove &lt;KODE&gt; — hapus kode\n"
+        "/beli &lt;KODE&gt; &lt;HARGA_BELI&gt; [SL] [TP1] — catat posisi OPEN\n"
+        "/jual &lt;KODE&gt; — tutup posisi OPEN\n"
+        "/sl &lt;KODE&gt; &lt;HARGA_SL_BARU&gt; — ubah stop loss\n"
+        "/posisi — daftar posisi OPEN\n"
         "/help — bantuan ini"
     )
     await update.message.reply_html(text)
@@ -190,6 +202,91 @@ async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_text(f"{ticker} dihapus. Total {total}.")
 
 
+def _parse_price(raw: str) -> float:
+    text = (raw or "").strip().replace(",", "")
+    value = float(text)
+    if value <= 0:
+        raise ValueError("harga harus lebih dari 0")
+    return value
+
+
+async def cmd_beli(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _guard(update):
+        return
+    if len(context.args) < 2:
+        await update.message.reply_text("Pakai: /beli BBCA 9000 [SL] [TP1]")
+        return
+    ticker = normalize_ticker(context.args[0])
+    try:
+        buy_price = _parse_price(context.args[1])
+        sl_price = _parse_price(context.args[2]) if len(context.args) > 2 else None
+        tp1_price = _parse_price(context.args[3]) if len(context.args) > 3 else None
+    except ValueError:
+        await update.message.reply_text("Harga tidak valid. Pakai: /beli BBCA 9000 [SL] [TP1]")
+        return
+    await update.message.reply_text(f"Mencatat {ticker}...")
+    try:
+        position = open_buy(ticker, buy_price, sl_price=sl_price, tp1_price=tp1_price)
+    except Exception as exc:  # noqa: BLE001
+        await update.message.reply_text(f"Gagal mencatat {ticker}: {exc}")
+        return
+    await update.message.reply_html(
+        "<b>Posisi OPEN</b>\n"
+        f"<b>{position['ticker']}</b> <code>{position['category']}</code>\n"
+        f"Beli <code>{position['buy_price']:.2f}</code> tgl <code>{position['buy_date']}</code>\n"
+        f"SL <code>{position['sl_price']:.2f}</code> "
+        f"TP1 <code>{position['tp1_price']:.2f}</code> "
+        f"TP2 <code>{position['tp2_price']:.2f}</code>"
+    )
+
+
+async def cmd_jual(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _guard(update):
+        return
+    if not context.args:
+        await update.message.reply_text("Pakai: /jual BBCA")
+        return
+    ticker = normalize_ticker(context.args[0])
+    try:
+        position = close_position(ticker)
+    except Exception as exc:  # noqa: BLE001
+        await update.message.reply_text(str(exc))
+        return
+    await update.message.reply_text(f"{position['ticker']} ditutup (CLOSED).")
+
+
+async def cmd_sl(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _guard(update):
+        return
+    if len(context.args) < 2:
+        await update.message.reply_text("Pakai: /sl BBCA 8800")
+        return
+    ticker = normalize_ticker(context.args[0])
+    try:
+        sl_price = _parse_price(context.args[1])
+        position = update_stop(ticker, sl_price)
+    except Exception as exc:  # noqa: BLE001
+        await update.message.reply_text(f"Gagal ubah SL: {exc}")
+        return
+    await update.message.reply_html(
+        f"SL <b>{position['ticker']}</b> sekarang <code>{position['sl_price']:.2f}</code>"
+    )
+
+
+async def cmd_posisi(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _guard(update):
+        return
+    rows = open_positions()
+    await update.message.reply_html(format_portfolio_html(rows))
+
+
+async def job_monitor_exit(context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        run_exit_monitor(force=False, dry_run=False)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Job monitor exit gagal: %s", exc)
+
+
 def main() -> int:
     setup_logging()
     if not TELEGRAM_TOKEN:
@@ -207,7 +304,17 @@ def main() -> int:
     app.add_handler(CommandHandler("watchlist", cmd_watchlist))
     app.add_handler(CommandHandler("add", cmd_add))
     app.add_handler(CommandHandler("remove", cmd_remove))
-    logger.info("Bot polling dimulai")
+    app.add_handler(CommandHandler("beli", cmd_beli))
+    app.add_handler(CommandHandler("jual", cmd_jual))
+    app.add_handler(CommandHandler("sl", cmd_sl))
+    app.add_handler(CommandHandler("posisi", cmd_posisi))
+    if app.job_queue is None:
+        logger.error(
+            'Job queue tidak tersedia. Pasang python-telegram-bot[job-queue].'
+        )
+        return 1
+    app.job_queue.run_repeating(job_monitor_exit, interval=300, first=15)
+    logger.info("Bot polling dimulai; monitor exit setiap 300 detik")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
     return 0
 

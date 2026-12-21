@@ -416,13 +416,57 @@ def _is_gemini_api_error(exc: BaseException) -> bool:
     return any(str(status) in blob for status in _RETRY_STATUS_CODES)
 
 
-def _call_gemini(client: Any, types: Any, prompt: str, model: str) -> str:
+EXIT_SYSTEM_INSTRUCTION = """
+Anda adalah analis exit disiplin untuk posisi momentum 1-5 hari di BEI/IDX.
+Jangan hype. Jangan mengarang harga. Pakai hanya data yang diberikan.
+Keluarkan HTML Telegram saja: <b>, <i>, dan <code>. Jangan pakai Markdown.
+Jangan pakai tag lain. Jangan tulis karakter <, >, atau & secara mentah.
+Maksimal 8-10 baris.
+
+Struktur wajib:
+1. Header urgent sesuai trigger.
+2. Harga beli, harga sekarang, PnL, hari holding, jarak ke EMA5 dan ke high.
+3. Satu aksi jelas, tepat salah satu:
+   JUAL SEMUA SEKARANG
+   JUAL 50% & GESER SL KE HARGA BELI
+   PERKETAT TRAILING STOP
+4. Satu baris pengingat: data yfinance tertunda sekitar 15 menit; cek bid-offer live sebelum menjual.
+
+Panduan aksi:
+- HARD_STOP_LOSS, TRAILING_STOP_HIT, TP2_REACHED, TIME_STOP: JUAL SEMUA SEKARANG
+- TP1_REACHED: JUAL 50% & GESER SL KE HARGA BELI
+- INTRADAY_EXHAUSTION: PERKETAT TRAILING STOP
+""".strip()
+
+ACTION_SELL_ALL = "JUAL SEMUA SEKARANG"
+ACTION_SELL_HALF = "JUAL 50% & GESER SL KE HARGA BELI"
+ACTION_TIGHTEN = "PERKETAT TRAILING STOP"
+YFINANCE_DELAY_REMINDER = (
+    "Data yfinance tertunda sekitar 15 menit; cek bid-offer live sebelum menjual."
+)
+
+
+def exit_action_for(trigger_type: str) -> str:
+    if trigger_type == "TP1_REACHED":
+        return ACTION_SELL_HALF
+    if trigger_type == "INTRADAY_EXHAUSTION":
+        return ACTION_TIGHTEN
+    return ACTION_SELL_ALL
+
+
+def _call_gemini(
+    client: Any,
+    types: Any,
+    prompt: str,
+    model: str,
+    system_instruction: str = SYSTEM_INSTRUCTION,
+) -> str:
     logger.info("Memanggil Gemini %s", model)
     response = client.models.generate_content(
         model=model,
         contents=prompt,
         config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
+            system_instruction=system_instruction,
             temperature=0.3,
         ),
     )
@@ -439,7 +483,7 @@ def _append_model_line(sanitized: str, model: str) -> str:
     return footer
 
 
-def _generate(prompt: str) -> str:
+def _generate(prompt: str, system_instruction: str = SYSTEM_INSTRUCTION) -> str:
     if not gemini_configured():
         raise GeminiUnavailable("GEMINI_API_KEY tidak diset")
 
@@ -451,7 +495,7 @@ def _generate(prompt: str) -> str:
     fallback = GEMINI_FALLBACK_MODEL
     used_model = primary
     try:
-        text = _call_gemini(client, types, prompt, primary)
+        text = _call_gemini(client, types, prompt, primary, system_instruction)
     except Exception as exc:
         if primary != fallback and _is_gemini_api_error(exc):
             logger.warning(
@@ -460,7 +504,7 @@ def _generate(prompt: str) -> str:
                 _gemini_error_reason(exc),
                 fallback,
             )
-            text = _call_gemini(client, types, prompt, fallback)
+            text = _call_gemini(client, types, prompt, fallback, system_instruction)
             used_model = fallback
         else:
             raise
@@ -478,6 +522,87 @@ def analyze_candidates(
         "Memanggil Gemini %s untuk %s kandidat", GEMINI_MODEL, len(candidates)
     )
     return _generate(prompt)
+
+
+def build_exit_prompt(
+    position: dict[str, Any],
+    market_data: dict[str, Any],
+    trigger_type: str,
+) -> str:
+    action = exit_action_for(trigger_type)
+    return (
+        "Buat alert jual singkat untuk posisi berikut. Jangan mengarang angka.\n"
+        f"Trigger: {trigger_type}\n"
+        f"Aksi wajib: {action}\n"
+        f"Ticker: {position.get('ticker')}\n"
+        f"Kategori: {position.get('category')}\n"
+        f"Harga beli: {_fmt(position.get('buy_price'))}\n"
+        f"Tanggal beli: {position.get('buy_date')}\n"
+        f"SL: {_fmt(position.get('sl_price'))} | "
+        f"TP1: {_fmt(position.get('tp1_price'))} | "
+        f"TP2: {_fmt(position.get('tp2_price'))}\n"
+        f"Harga sekarang: {_fmt(market_data.get('last_price'))}\n"
+        f"Day open/high/low: {_fmt(market_data.get('day_open'))} / "
+        f"{_fmt(market_data.get('day_high'))} / {_fmt(market_data.get('day_low'))}\n"
+        f"PnL: {_fmt(market_data.get('pnl_pct'))}%\n"
+        f"Holding days: {market_data.get('holding_days')}\n"
+        f"Highest price: {_fmt(market_data.get('highest_price'))}\n"
+        f"Drawdown from high: {_fmt(market_data.get('drawdown_from_high_pct'))}%\n"
+        f"EMA5: {_fmt(market_data.get('ema5'))} | "
+        f"Jarak ke EMA5: {_fmt(market_data.get('dist_ema5_pct'))}%\n"
+        f"Jarak ke high: {_fmt(market_data.get('dist_high_pct'))}%\n"
+        f"SAR: {_fmt(market_data.get('sar_value'))} | "
+        f"RSI14: {_fmt(market_data.get('rsi14'))} | "
+        f"vol_ratio_10: {_fmt(market_data.get('vol_ratio_10'))}\n"
+        f"Upper shadow ratio: {_fmt(market_data.get('upper_shadow_ratio'), 3)}\n"
+        f"Pengingat wajib: {YFINANCE_DELAY_REMINDER}"
+    )
+
+
+def fallback_exit_html(
+    position: dict[str, Any],
+    market_data: dict[str, Any],
+    trigger_type: str,
+    reason: str,
+) -> str:
+    ticker = html.escape(str(position.get("ticker") or ""))
+    action = exit_action_for(trigger_type)
+    lines = [
+        f"<b>EXIT {html.escape(trigger_type)}</b> — <b>{ticker}</b>",
+        (
+            f"Beli <code>{_fmt(position.get('buy_price'))}</code> | "
+            f"Now <code>{_fmt(market_data.get('last_price'))}</code> | "
+            f"PnL <code>{_fmt(market_data.get('pnl_pct'))}%</code> | "
+            f"Hold <code>{market_data.get('holding_days')}</code> hari"
+        ),
+        (
+            f"EMA5 <code>{_fmt(market_data.get('ema5'))}</code> "
+            f"(jarak <code>{_fmt(market_data.get('dist_ema5_pct'))}%</code>) | "
+            f"High <code>{_fmt(market_data.get('highest_price'))}</code> "
+            f"(jarak <code>{_fmt(market_data.get('dist_high_pct'))}%</code>)"
+        ),
+        f"<b>{html.escape(action)}</b>",
+        f"<i>{html.escape(YFINANCE_DELAY_REMINDER)}</i>",
+        f"<i>Analisis AI dilewati: {html.escape(reason)}</i>",
+    ]
+    return sanitize_telegram_html("\n".join(lines))
+
+
+def analyze_exit_signal(
+    position: dict[str, Any],
+    market_data: dict[str, Any],
+    trigger_type: str,
+) -> str:
+    if not gemini_configured():
+        raise GeminiUnavailable("GEMINI_API_KEY tidak diset")
+    prompt = build_exit_prompt(position, market_data, trigger_type)
+    logger.info(
+        "Memanggil Gemini %s untuk exit %s %s",
+        GEMINI_MODEL,
+        position.get("ticker"),
+        trigger_type,
+    )
+    return _generate(prompt, system_instruction=EXIT_SYSTEM_INSTRUCTION)
 
 
 def _ihsg_fallback_lines(ihsg_news: list[dict[str, str]] | None) -> list[str]:

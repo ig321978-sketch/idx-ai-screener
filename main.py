@@ -11,7 +11,9 @@ from typing import Any
 from src.ai_analyst import GeminiUnavailable, analyze_candidates, fallback_html
 from src.config import gemini_configured, load_watchlist, normalize_ticker, setup_logging
 from src.db_logger import log_signals
+from src.exit_monitor import run_exit_monitor
 from src.news_fetcher import attach_news, fetch_ihsg_news, format_news_lines
+from src.portfolio_manager import format_portfolio_html, format_portfolio_summary, load_positions
 from src.screener import analyze_ticker, screen_watchlist
 from src.telegram_notifier import send_html
 
@@ -33,6 +35,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--ticker",
         type=str,
         help="Analisis satu kode saham dan lewati filter screener",
+    )
+    parser.add_argument(
+        "--monitor-exit",
+        action="store_true",
+        help="Pantau posisi OPEN dan kirim alert jual jika trigger terpenuhi",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Jalankan monitor exit meski di luar jam bursa IDX",
     )
     return parser.parse_args(argv)
 
@@ -151,7 +163,20 @@ def handle_single(ticker: str, dry_run: bool) -> int:
     return 0
 
 
+def handle_monitor(force: bool, dry_run: bool) -> int:
+    summary = run_exit_monitor(force=force, dry_run=dry_run)
+    if summary.get("send_failed"):
+        return 1
+    if summary.get("failed") and not summary.get("results"):
+        return 1
+    return 0
+
+
 def handle_scan(dry_run: bool) -> int:
+    positions = load_positions()
+    print(format_portfolio_summary(positions))
+    print()
+
     watchlist = load_watchlist()
     logger.info("Memindai %s ticker", len(watchlist))
     result = screen_watchlist(watchlist)
@@ -184,6 +209,7 @@ def handle_scan(dry_run: bool) -> int:
     send_failed = False
     if not dry_run:
         payload = analysis if str(analysis).startswith("<") else f"<pre>{analysis}</pre>"
+        payload = f"{format_portfolio_html(positions)}\n\n{payload}"
         if not send_html(payload):
             logger.error("Pengiriman Telegram gagal")
             send_failed = True
@@ -200,6 +226,8 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging()
     args = parse_args(argv)
     try:
+        if args.monitor_exit:
+            return handle_monitor(force=args.force, dry_run=args.dry_run)
         if args.ticker:
             return handle_single(args.ticker, dry_run=args.dry_run)
         return handle_scan(dry_run=args.dry_run)
