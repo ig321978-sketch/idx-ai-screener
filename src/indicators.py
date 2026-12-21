@@ -1,8 +1,7 @@
-"""Hand-written technical indicators aligned with TradingView / Chartbit.
+"""Hand-written short-term momentum indicators (pandas/numpy only).
 
-RSI uses Wilder smoothing. Parabolic SAR uses Wilder/TradingView rules
-(AF start 0.02, increment 0.02, max 0.20). SMA and volume MA are simple
-rolling means. pandas-ta is not used.
+EMA 5 / EMA 10, SMA 20, Parabolic SAR (step 0.02, max 0.20), Wilder RSI 14,
+Wilder ATR 14, and Volume MA 10. pandas-ta is not used.
 """
 
 from __future__ import annotations
@@ -14,8 +13,8 @@ import pandas as pd
 
 MIN_BARS = 30
 
-MA_GOLDEN_CROSS = "GOLDEN_CROSS"
-MA_BULLISH_ALIGNED = "BULLISH_ALIGNED"
+MA_EMA_GOLDEN_CROSS = "EMA_GOLDEN_CROSS"
+MA_MOMENTUM_ALIGNED = "MOMENTUM_ALIGNED"
 MA_BREAKOUT_MA = "BREAKOUT_MA"
 MA_BEARISH = "BEARISH"
 MA_CONSOLIDATION = "CONSOLIDATION"
@@ -23,6 +22,11 @@ MA_CONSOLIDATION = "CONSOLIDATION"
 
 def sma(series: pd.Series, period: int) -> pd.Series:
     return series.rolling(window=period, min_periods=period).mean()
+
+
+def ema(series: pd.Series, period: int) -> pd.Series:
+    """Exponential moving average, TradingView-style span, no adjust."""
+    return series.astype(float).ewm(span=period, adjust=False, min_periods=period).mean()
 
 
 def rsi_wilder(close: pd.Series, period: int = 14) -> pd.Series:
@@ -60,6 +64,37 @@ def _rsi_from_avgs(avg_gain: float, avg_loss: float) -> float:
     return 100.0 - (100.0 / (1.0 + rs))
 
 
+def atr_wilder(
+    high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14
+) -> pd.Series:
+    """Wilder ATR.
+
+    True range uses the previous close. The first ATR is the SMA of the first
+    `period` true ranges. Subsequent values use Wilder smoothing.
+    """
+    highs = high.astype(float).to_numpy()
+    lows = low.astype(float).to_numpy()
+    closes = close.astype(float).to_numpy()
+    n = len(closes)
+    atr = np.full(n, np.nan)
+    if n <= period:
+        return pd.Series(atr, index=close.index)
+
+    tr = np.empty(n, dtype=float)
+    tr[0] = highs[0] - lows[0]
+    for i in range(1, n):
+        tr[i] = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1]),
+        )
+
+    atr[period - 1] = float(np.mean(tr[:period]))
+    for i in range(period, n):
+        atr[i] = (atr[i - 1] * (period - 1) + tr[i]) / period
+    return pd.Series(atr, index=close.index)
+
+
 def parabolic_sar(
     high: pd.Series,
     low: pd.Series,
@@ -92,7 +127,6 @@ def parabolic_sar(
 
     af = step
     sar[1] = prev_sar + step * (prev_ep - prev_sar)
-    # Clamp the first SAR to the first bar extreme, matching typical starts.
     if uptrend:
         sar[1] = min(sar[1], lows[0])
     else:
@@ -143,30 +177,30 @@ def parabolic_sar(
 
 def classify_ma_status(
     close: float,
-    ma10: float,
+    ema5: float,
+    ema10: float,
     ma20: float,
-    ma10_prev: float,
-    ma20_prev: float,
+    ema5_prev: float,
+    ema10_prev: float,
 ) -> str:
-    """Classify moving-average structure.
+    """Classify short-term EMA / SMA structure.
 
-    GOLDEN_CROSS: MA10 crossed above MA20 on this bar
-        (ma10_prev <= ma20_prev and ma10 > ma20).
-    BULLISH_ALIGNED: close > ma10 > ma20.
-    BREAKOUT_MA: close > ma10 and close > ma20, ma10 < ma20, and ma10 is
-        rising (ma10 > ma10_prev), so MA10 is approaching MA20 from below.
-    GOLDEN_CROSS has priority, then BULLISH_ALIGNED, then BREAKOUT_MA.
-    BEARISH: close < ma20, or ma10 < ma20 with weak structure.
-    CONSOLIDATION: remaining mixed cases (for example close >= ma20 while
-        MA10 is still below MA20 and not rising).
+    EMA_GOLDEN_CROSS: EMA5 crossed above EMA10 on this bar
+        (ema5_prev <= ema10_prev and ema5 > ema10).
+    MOMENTUM_ALIGNED: close > ema5 > ema10 and close > ma20.
+    BREAKOUT_MA: close > ema5 and close > ma20, ema5 < ema10, and EMA5 is
+        rising (ema5 > ema5_prev), so EMA5 is approaching EMA10 from below.
+    EMA_GOLDEN_CROSS has priority, then MOMENTUM_ALIGNED, then BREAKOUT_MA.
+    BEARISH: close < ma20, or ema5 < ema10 with weak structure.
+    CONSOLIDATION: remaining mixed cases.
     """
-    if ma10_prev <= ma20_prev and ma10 > ma20:
-        return MA_GOLDEN_CROSS
-    if close > ma10 > ma20:
-        return MA_BULLISH_ALIGNED
-    if close > ma10 and close > ma20 and ma10 < ma20 and ma10 > ma10_prev:
+    if ema5_prev <= ema10_prev and ema5 > ema10:
+        return MA_EMA_GOLDEN_CROSS
+    if close > ema5 > ema10 and close > ma20:
+        return MA_MOMENTUM_ALIGNED
+    if close > ema5 and close > ma20 and ema5 < ema10 and ema5 > ema5_prev:
         return MA_BREAKOUT_MA
-    if close < ma20 or ma10 < ma20:
+    if close < ma20 or ema5 < ema10:
         return MA_BEARISH
     return MA_CONSOLIDATION
 
@@ -176,6 +210,14 @@ def upper_shadow_ratio(open_: float, high: float, low: float, close: float) -> f
     if span == 0:
         return 0.0
     return (high - max(open_, close)) / span
+
+
+def close_strength_value(high: float, low: float, close: float) -> float:
+    """Close location in the day's range: (close - low) / (high - low)."""
+    span = high - low
+    if span == 0:
+        return 0.0
+    return (close - low) / span
 
 
 def _safe_float(value: Any) -> float | None:
@@ -193,9 +235,9 @@ def _safe_float(value: Any) -> float | None:
 def compute_indicators(
     df: pd.DataFrame, ticker: str, category: str | None = None
 ) -> dict[str, Any]:
-    """Return the latest indicator snapshot for one ticker.
+    """Return the latest short-term indicator snapshot for one ticker.
 
-    high_20d / low_20d use the last 20 completed bars including the latest bar.
+    high_5d / high_10d / low_5d use the last N completed bars including today.
     tx_value_idr is close * volume; tx_value_bn is that value in billions, 2 d.p.
     """
     if df is None or df.empty:
@@ -218,11 +260,13 @@ def compute_indicators(
     open_ = frame["Open"].astype(float)
     volume = frame["Volume"].astype(float).fillna(0.0)
 
-    ma10 = sma(close, 10)
+    ema5 = ema(close, 5)
+    ema10 = ema(close, 10)
     ma20 = sma(close, 20)
     rsi = rsi_wilder(close, 14)
+    atr = atr_wilder(high, low, close, 14)
     sar = parabolic_sar(high, low, close)
-    vol_ma20 = sma(volume, 20)
+    vol_ma10 = sma(volume, 10)
 
     last = frame.index[-1]
     prev_close = _safe_float(close.iloc[-2])
@@ -231,25 +275,29 @@ def compute_indicators(
     last_high = _safe_float(high.iloc[-1])
     last_low = _safe_float(low.iloc[-1])
     last_volume = _safe_float(volume.iloc[-1])
-    last_ma10 = _safe_float(ma10.iloc[-1])
+    last_ema5 = _safe_float(ema5.iloc[-1])
+    last_ema10 = _safe_float(ema10.iloc[-1])
+    prev_ema5 = _safe_float(ema5.iloc[-2])
+    prev_ema10 = _safe_float(ema10.iloc[-2])
     last_ma20 = _safe_float(ma20.iloc[-1])
-    prev_ma10 = _safe_float(ma10.iloc[-2])
-    prev_ma20 = _safe_float(ma20.iloc[-2])
     last_rsi = _safe_float(rsi.iloc[-1])
     prev_rsi = _safe_float(rsi.iloc[-2])
+    last_atr = _safe_float(atr.iloc[-1])
     last_sar = _safe_float(sar.iloc[-1])
-    last_vol_ma = _safe_float(vol_ma20.iloc[-1])
+    last_vol_ma = _safe_float(vol_ma10.iloc[-1])
 
     needed = [
         last_close,
         last_open,
         last_high,
         last_low,
-        last_ma10,
+        last_ema5,
+        last_ema10,
+        prev_ema5,
+        prev_ema10,
         last_ma20,
-        prev_ma10,
-        prev_ma20,
         last_rsi,
+        last_atr,
         last_sar,
         last_vol_ma,
         last_volume,
@@ -261,7 +309,7 @@ def compute_indicators(
     if prev_close and prev_close != 0:
         pct_change = (last_close - prev_close) / prev_close * 100.0
 
-    vol_ratio = (last_volume / last_vol_ma) if last_vol_ma else 0.0
+    vol_ratio_10 = (last_volume / last_vol_ma) if last_vol_ma else 0.0
     sar_bullish_series = sar < close
     sar_bullish = bool(last_sar < last_close)
 
@@ -274,9 +322,9 @@ def compute_indicators(
             sar_just_flipped = True
             break
 
-    window = frame.iloc[-20:]
-    high_20d = float(window["High"].max())
-    low_20d = float(window["Low"].min())
+    high_5d = float(frame.iloc[-5:]["High"].max())
+    high_10d = float(frame.iloc[-10:]["High"].max())
+    low_5d = float(frame.iloc[-5:]["Low"].min())
 
     date_value = last
     if hasattr(date_value, "strftime"):
@@ -285,9 +333,13 @@ def compute_indicators(
         date_str = str(date_value)[:10]
 
     ma_status = classify_ma_status(
-        last_close, last_ma10, last_ma20, prev_ma10, prev_ma20
+        last_close, last_ema5, last_ema10, last_ma20, prev_ema5, prev_ema10
     )
-
+    strength = close_strength_value(last_high, last_low, last_close)
+    dist_from_ema5_pct = (
+        (last_close - last_ema5) / last_ema5 * 100.0 if last_ema5 else 0.0
+    )
+    atr_pct = (last_atr / last_close * 100.0) if last_close else 0.0
     tx_value_idr = float(last_close) * float(last_volume)
     tx_value_bn = round(tx_value_idr / 1_000_000_000, 2)
 
@@ -300,24 +352,31 @@ def compute_indicators(
         "low": last_low,
         "close": last_close,
         "pct_change": pct_change,
-        "ma10": last_ma10,
+        "ema5": last_ema5,
+        "ema10": last_ema10,
+        "ema5_prev": prev_ema5,
+        "ema10_prev": prev_ema10,
         "ma20": last_ma20,
-        "ma10_prev": prev_ma10,
-        "ma20_prev": prev_ma20,
         "ma_status": ma_status,
+        "dist_from_ema5_pct": dist_from_ema5_pct,
+        "close_strength": strength,
+        "close_strength_pct": strength * 100.0,
+        "upper_shadow_ratio": upper_shadow_ratio(
+            last_open, last_high, last_low, last_close
+        ),
         "sar_bullish": sar_bullish,
         "sar_value": last_sar,
         "sar_just_flipped": sar_just_flipped,
         "rsi14": last_rsi,
         "rsi_prev": prev_rsi if prev_rsi is not None else last_rsi,
+        "atr14": last_atr,
+        "atr_pct": atr_pct,
         "volume": last_volume,
-        "vol_ma20": last_vol_ma,
-        "vol_ratio": vol_ratio,
+        "vol_ma10": last_vol_ma,
+        "vol_ratio_10": vol_ratio_10,
         "tx_value_idr": tx_value_idr,
         "tx_value_bn": tx_value_bn,
-        "high_20d": high_20d,
-        "low_20d": low_20d,
-        "upper_shadow_ratio": upper_shadow_ratio(
-            last_open, last_high, last_low, last_close
-        ),
+        "high_5d": high_5d,
+        "high_10d": high_10d,
+        "low_5d": low_5d,
     }

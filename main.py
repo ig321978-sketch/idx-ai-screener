@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI for the IDX AI stock screener."""
+"""CLI for the IDX short-term momentum screener."""
 
 from __future__ import annotations
 
@@ -20,7 +20,9 @@ logger = logging.getLogger("main")
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Screener saham IDX + berita + analis Gemini + notifikasi Telegram"
+        description=(
+            "Screener momentum 1-5 hari IDX + berita + analis Gemini + notifikasi Telegram"
+        )
     )
     parser.add_argument(
         "--dry-run",
@@ -37,6 +39,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def format_indicator_table(row: dict[str, Any]) -> str:
     flags = ", ".join(row.get("flags") or []) or "-"
+    risk_flags = ", ".join(row.get("risk_flags") or []) or "-"
     lines = [
         f"=== {row['ticker']} ===",
         f"category          : {row.get('category')}",
@@ -46,26 +49,34 @@ def format_indicator_table(row: dict[str, Any]) -> str:
         f"low               : {row['low']:.4f}",
         f"close             : {row['close']:.4f}",
         f"pct_change        : {row['pct_change']:.4f}",
-        f"ma10              : {row['ma10']:.4f}",
+        f"ema5              : {row['ema5']:.4f}",
+        f"ema10             : {row['ema10']:.4f}",
+        f"ema5_prev         : {row['ema5_prev']:.4f}",
+        f"ema10_prev        : {row['ema10_prev']:.4f}",
         f"ma20              : {row['ma20']:.4f}",
-        f"ma10_prev         : {row['ma10_prev']:.4f}",
-        f"ma20_prev         : {row['ma20_prev']:.4f}",
         f"ma_status         : {row['ma_status']}",
+        f"dist_from_ema5_pct: {row['dist_from_ema5_pct']:.4f}",
+        f"close_strength    : {row['close_strength']:.4f}",
+        f"close_strength_pct: {row['close_strength_pct']:.4f}",
+        f"upper_shadow_ratio: {row['upper_shadow_ratio']:.4f}",
         f"sar_value         : {row['sar_value']:.4f}",
         f"sar_bullish       : {row['sar_bullish']}",
         f"sar_just_flipped  : {row['sar_just_flipped']}",
         f"rsi14             : {row['rsi14']:.4f}",
         f"rsi_prev          : {row['rsi_prev']:.4f}",
+        f"atr14             : {row['atr14']:.4f}",
+        f"atr_pct           : {row['atr_pct']:.4f}",
         f"volume            : {row['volume']:.0f}",
-        f"vol_ma20          : {row['vol_ma20']:.2f}",
-        f"vol_ratio         : {row['vol_ratio']:.4f}",
+        f"vol_ma10          : {row['vol_ma10']:.2f}",
+        f"vol_ratio_10      : {row['vol_ratio_10']:.4f}",
         f"tx_value_idr      : {row.get('tx_value_idr', 0):.2f}",
         f"tx_value_bn       : {row.get('tx_value_bn', 0):.2f}",
-        f"high_20d          : {row['high_20d']:.4f}",
-        f"low_20d           : {row['low_20d']:.4f}",
-        f"upper_shadow_ratio: {row['upper_shadow_ratio']:.4f}",
+        f"high_5d           : {row['high_5d']:.4f}",
+        f"high_10d          : {row['high_10d']:.4f}",
+        f"low_5d            : {row['low_5d']:.4f}",
         f"tier              : {row.get('tier')}",
         f"flags             : {flags}",
+        f"risk_flags        : {risk_flags}",
         f"score             : {row.get('score', 0):.4f}",
     ]
     news = row.get("news")
@@ -86,7 +97,7 @@ def run_ai(
     dry_run: bool,
     ihsg_news: list[dict[str, str]] | None = None,
 ) -> tuple[str, bool]:
-    """Return (html_or_text, gemini_ran)."""
+    """Return (html_or_text, gemini_ran). Gemini failure uses deterministic fallback."""
     if not gemini_configured():
         reason = "GEMINI_API_KEY tidak tersedia; analisis AI dilewati."
         print(reason)
@@ -102,16 +113,13 @@ def run_ai(
     except GeminiUnavailable as exc:
         reason = str(exc)
         print(f"Analisis AI dilewati: {reason}")
-        if dry_run:
-            return fallback_html(candidates, reason, ihsg_news=ihsg_news), False
-        raise
+        logger.warning(reason)
+        return fallback_html(candidates, reason, ihsg_news=ihsg_news), False
     except Exception as exc:  # noqa: BLE001
         reason = f"Gemini gagal: {exc}"
         logger.error(reason)
         print(reason)
-        if dry_run:
-            return fallback_html(candidates, reason, ihsg_news=ihsg_news), False
-        raise
+        return fallback_html(candidates, reason, ihsg_news=ihsg_news), False
 
 
 def handle_single(ticker: str, dry_run: bool) -> int:
