@@ -7,6 +7,7 @@ import logging
 from typing import Any
 
 from src.config import GEMINI_API_KEY, GEMINI_MODEL, gemini_configured
+from src.telegram_notifier import sanitize_telegram_html
 
 logger = logging.getLogger(__name__)
 
@@ -15,12 +16,16 @@ Anda adalah analis teknikal BEI yang objektif dan disiplin risiko.
 Jangan memakai bahasa hype. Pahami fraksi harga IDX dan likuiditas saham.
 Gunakan hanya data yang diberikan. Jangan mengarang angka.
 Keluarkan HTML Telegram saja: <b>, <i>, dan <code>. Jangan pakai Markdown.
+Jangan pakai tag lain seperti <br>, <p>, <ul>, <li>, <div>, atau tag kosong <>.
+Jangan tulis karakter <, >, atau & secara mentah di luar tag. Untuk perbandingan
+tulis kata "di bawah" atau "di atas", misalnya "vol ratio di bawah 1.2",
+bukan "vol ratio < 1.2".
 Untuk setiap kandidat tulis:
 1. Ticker, close, % perubahan, tier sinyal
 2. Bacaan singkat SAR, MA10/MA20, RSI, volume
 3. Rencana trading: entry (buy on breakout atau buy on weakness dekat MA),
    resistansi terdekat sebagai TP, stop ketat dari SAR atau MA20, perkiraan R:R
-4. Catatan risiko jika vol_ratio < 1.2, RSI mendekati 70, atau upper_shadow_ratio tinggi
+4. Catatan risiko jika vol_ratio di bawah 1.2, RSI mendekati 70, atau upper_shadow_ratio tinggi
 Akhiri dengan catatan bahwa keputusan final tetap perlu cek Bid-Offer dan
 Broker Summary di Stockbit.
 """.strip()
@@ -86,7 +91,7 @@ def analyze_candidates(candidates: list[dict[str, Any]]) -> str:
     text = (getattr(response, "text", None) or "").strip()
     if not text:
         raise RuntimeError("Gemini mengembalikan respons kosong")
-    return text
+    return sanitize_telegram_html(text)
 
 
 def fallback_html(candidates: list[dict[str, Any]], reason: str) -> str:
@@ -107,4 +112,4 @@ def fallback_html(candidates: list[dict[str, Any]], reason: str) -> str:
     lines.append(
         "<i>Keputusan final tetap perlu cek Bid-Offer dan Broker Summary di Stockbit.</i>"
     )
-    return "\n".join(lines)
+    return sanitize_telegram_html("\n".join(lines))
