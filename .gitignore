@@ -17,3 +17,4 @@ build/
 .vscode/
 *.log
 .DS_Store
+.report-sent

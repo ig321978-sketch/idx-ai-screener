@@ -14,6 +14,12 @@ from src.db_logger import log_signals
 from src.exit_monitor import run_exit_monitor
 from src.news_fetcher import attach_news, fetch_ihsg_news, format_news_lines
 from src.portfolio_manager import format_portfolio_html, format_portfolio_summary, load_positions
+from src.report_schedule import (
+    latest_data_date,
+    no_data_today_html,
+    now_wib,
+    report_header_html,
+)
 from src.screener import analyze_ticker, screen_watchlist
 from src.telegram_notifier import send_html
 
@@ -45,6 +51,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--force",
         action="store_true",
         help="Jalankan monitor exit meski di luar jam bursa IDX",
+    )
+    parser.add_argument(
+        "--scheduled",
+        action="store_true",
+        help="Mode laporan sore terjadwal: hanya kirim rekomendasi dari data hari ini",
     )
     return parser.parse_args(argv)
 
@@ -172,7 +183,7 @@ def handle_monitor(force: bool, dry_run: bool) -> int:
     return 0
 
 
-def handle_scan(dry_run: bool) -> int:
+def handle_scan(dry_run: bool, scheduled: bool = False) -> int:
     positions = load_positions()
     print(format_portfolio_summary(positions))
     print()
@@ -194,6 +205,31 @@ def handle_scan(dry_run: bool) -> int:
         print(f"Dilewati karena likuiditas: {skipped}")
 
     print(f"Kandidat lolos filter: {len(result['candidates'])}")
+    data_date = latest_data_date(result["analyzed"])
+    print(f"Tanggal data harga: {data_date}")
+    if scheduled and not result["analyzed"]:
+        # Jangan kirim laporan kosong; run cadangan berikutnya akan mencoba lagi.
+        logger.error("Semua data saham gagal diunduh; laporan tidak dikirim")
+        return 1
+    if scheduled:
+        today = now_wib().strftime("%Y-%m-%d")
+        if data_date != today:
+            logger.warning("Data terakhir %s, bukan hari ini (%s)", data_date, today)
+            notice = no_data_today_html(data_date, now_wib())
+            print(notice)
+            if not dry_run and not send_html(notice):
+                logger.error("Pengiriman Telegram gagal")
+                return 1
+            return 0
+        # Satu saham bisa tertinggal (suspensi atau data Yahoo kosong).
+        fresh = [row for row in result["selected"] if str(row["date"]) == today]
+        if len(fresh) < len(result["selected"]):
+            logger.warning(
+                "%s kandidat dilewati karena datanya bukan hari ini",
+                len(result["selected"]) - len(fresh),
+            )
+        result["selected"] = fresh
+
     ihsg_news = fetch_ihsg_news()
     print_ihsg_news(ihsg_news)
     selected = attach_news(result["selected"])
@@ -209,7 +245,8 @@ def handle_scan(dry_run: bool) -> int:
     send_failed = False
     if not dry_run:
         payload = analysis if str(analysis).startswith("<") else f"<pre>{analysis}</pre>"
-        payload = f"{format_portfolio_html(positions)}\n\n{payload}"
+        header = report_header_html(data_date, now_wib(), scheduled)
+        payload = f"{header}\n\n{format_portfolio_html(positions)}\n\n{payload}"
         if not send_html(payload):
             logger.error("Pengiriman Telegram gagal")
             send_failed = True
@@ -230,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
             return handle_monitor(force=args.force, dry_run=args.dry_run)
         if args.ticker:
             return handle_single(args.ticker, dry_run=args.dry_run)
-        return handle_scan(dry_run=args.dry_run)
+        return handle_scan(dry_run=args.dry_run, scheduled=args.scheduled)
     except KeyboardInterrupt:
         logger.info("Dihentikan pengguna")
         return 130

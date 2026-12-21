@@ -63,7 +63,8 @@ Workflow `.github/workflows/idx_screener.yml` memakai Python 3.11, memasang `req
 
 Jadwal (hari bursa Senin–Jumat):
 
-- `25 8 * * 1-5` = 15:25 WIB, laporan sekitar 15:30 WIB sebelum pre-close
+- Laporan sore: target 15:25 WIB, sebelum pre-close. GitHub sering menunda jadwal, jadi workflow dipicu tujuh kali antara 11:37 dan 15:43 WIB. Run pertama menunggu sampai 15:25 WIB lalu mengirim laporan; run lain berhenti jika laporan hari itu sudah terkirim. Run yang tertunda sampai lewat 20:00 WIB tidak mengirim apa pun.
+- Run terjadwal memakai `python main.py --scheduled`: jika data harga terbaru bukan dari hari ini (misalnya bursa libur), yang terkirim hanya pemberitahuan singkat tanpa rekomendasi.
 - `*/15 2-8 * * 1-5` UTC = setiap 15 menit, 09:00–15:00 WIB, monitor exit
 - `workflow_dispatch` untuk jalan manual
 
