@@ -8,7 +8,8 @@ Proyek ini hanya untuk analisis dan notifikasi. Tidak ada eksekusi order atau tr
 
 - Data harian Yahoo Finance lewat `yfinance` (`period=6mo`, `interval=1d`). Kode tanpa `.JK` otomatis ditambah suffix.
 - Indikator ditulis tangan dengan pandas/numpy (tanpa `pandas-ta`): EMA 5, EMA 10, SMA 20, Parabolic SAR, RSI 14 Wilder, ATR 14 Wilder, volume MA 10, nilai transaksi, close strength.
-- Watchlist 30 nama dalam dua kategori: `liquid_bluechip` dan `midcap_aggressive`.
+- Watchlist 115 nama dalam dua kategori: `liquid_bluechip` dan `midcap_aggressive`.
+- Monitor posisi OPEN: alert jual intraday dari `portfolio.json`, dengan sinkron Supabase opsional ke tabel `active_positions`.
 - Filter likuiditas: blue-chip minimal Rp20 miliar, midcap minimal Rp5 miliar nilai transaksi harian.
 - Berita Google News RSS bahasa Indonesia untuk kandidat dan IHSG.
 - Screener dua tingkat per kategori, maksimal 7 kandidat ke Gemini `gemini-4-neon`, dengan fallback `gemini-3.5-flash-lite` (SDK resmi `google-genai`).
@@ -44,7 +45,7 @@ Isi `.env` sesuai kebutuhan. Jangan commit file `.env`.
 | `SUPABASE_URL` | Opsional | Jika kosong bersama `SUPABASE_KEY`, logger database dilewati. |
 | `SUPABASE_KEY` | Opsional | Service role atau anon key sesuai kebijakan RLS Anda. |
 
-Jalankan `schema.sql` di SQL editor Supabase sebelum mengaktifkan logger. Unique `(signal_date, ticker)` mencegah duplikat di sesi yang sama. Jika tabel lama sudah ada, skrip yang sama menambah kolom momentum baru.
+Jalankan `schema.sql` di SQL editor Supabase sebelum mengaktifkan logger. Unique `(signal_date, ticker)` mencegah duplikat di sesi yang sama. Jika tabel lama sudah ada, skrip yang sama menambah kolom momentum baru. Skrip yang sama juga membuat tabel `active_positions` untuk sinkron portofolio. Jika `SUPABASE_URL` dan `SUPABASE_KEY` kosong, posisi hanya disimpan di `portfolio.json`.
 
 ## GitHub Secrets
 
@@ -58,12 +59,15 @@ Di repository: **Settings → Secrets and variables → Actions**, tambahkan:
 - `SUPABASE_URL` (boleh kosong)
 - `SUPABASE_KEY` (boleh kosong)
 
-Workflow `.github/workflows/idx_screener.yml` memakai Python 3.11, memasang `requirements.txt`, lalu menjalankan `python main.py`. Workflow `.github/workflows/list_gemini_models.yml` hanya `workflow_dispatch`: ia memanggil `client.models.list()` dan mencetak nama model yang mendukung `generateContent`, tanpa menampilkan kunci API.
+Workflow `.github/workflows/idx_screener.yml` memakai Python 3.11, memasang `requirements.txt`, lalu menjalankan `python main.py`. Workflow `.github/workflows/list_gemini_models.yml` hanya `workflow_dispatch`: ia memanggil `client.models.list()` dan mencetak nama model yang mendukung `generateContent`, tanpa menampilkan kunci API. Workflow `.github/workflows/intraday_exit.yml` menjalankan `python main.py --monitor-exit`.
 
 Jadwal (hari bursa Senin–Jumat):
 
 - `25 8 * * 1-5` = 15:25 WIB, laporan sekitar 15:30 WIB sebelum pre-close
+- `*/15 2-8 * * 1-5` UTC = setiap 15 menit, 09:00–15:00 WIB, monitor exit
 - `workflow_dispatch` untuk jalan manual
+
+Workflow monitor exit paling efektif jika Supabase aktif, supaya `/beli` dari bot Telegram tersinkron ke GitHub Actions. Runner GitHub Actions tidak menyimpan `portfolio.json` antar-jalan. Data yfinance tertunda sekitar 15 menit; cek bid-offer live sebelum menjual.
 
 Pengiriman Telegram yang gagal membuat proses keluar dengan kode bukan nol. HTML keluar disanitasi: hanya tag yang aman untuk Telegram, dan karakter `<`, `>`, `&` pada judul berita atau teks dinamis di-escape. Pesan yang lebih dari 4000 karakter dipecah.
 
@@ -83,7 +87,15 @@ python main.py --ticker IMPC
 
 # Satu saham + dry-run (indikator dan berita tetap dicetak meski GEMINI_API_KEY kosong)
 python main.py --ticker IMPC --dry-run
+
+# Monitor posisi OPEN; di luar jam bursa dilewati tanpa error
+python main.py --monitor-exit
+
+# Paksa monitor di luar jam bursa, cetak saja
+python main.py --monitor-exit --force --dry-run
 ```
+
+Laporan sore `python main.py` menampilkan ringkasan portofolio aktif di atas, sebelum kandidat beli baru. Logika screener beli 15:30 WIB tidak berubah.
 
 Jika unduhan Yahoo gagal, fetcher mencoba ulang lalu mencatat error. Satu ticker yang gagal tidak menghentikan pemindaian watchlist. Kegagalan RSS mengembalikan daftar kosong dan tidak menghentikan pipeline.
 
@@ -107,16 +119,18 @@ Perintah (hanya `TELEGRAM_CHAT_ID`):
 - `/watchlist` — dikelompokkan per kategori
 - `/add <KODE> [bluechip|midcap]` — default `midcap`; divalidasi dulu ke yfinance
 - `/remove <KODE>`
+- `/beli <KODE> <HARGA_BELI> [SL] [TP1]` — catat posisi OPEN; SL/TP default mengikuti kategori
+- `/jual <KODE>` — tutup posisi
+- `/sl <KODE> <HARGA_SL_BARU>` — ubah stop loss
+- `/posisi` — daftar posisi OPEN
+
+Bot juga menjalankan monitor exit setiap 300 detik lewat job-queue. Di luar jam bursa IDX job itu dilewati.
 
 Pesan memakai `parse_mode=HTML`.
 
 ## Watchlist
 
-`watchlist.json` berisi 30 kode tanpa suffix `.JK`.
-
-**liquid_bluechip** (15): BBCA, BBRI, BMRI, BBNI, TLKM, ASII, UNTR, ICBP, KLBF, AMMN, BREN, ANTM, INCO, PTBA, PGAS.
-
-**midcap_aggressive** (15): IMPC, BRMS, MEDC, ENRG, ESSA, RAJA, PTRO, CUAN, PGEO, MBMA, NCKL, MAPI, SSIA, CTRA, AUTO.
+`watchlist.json` berisi 115 kode tanpa suffix `.JK`: 37 `liquid_bluechip` dan 78 `midcap_aggressive`. Daftar lengkap ada di file itu.
 
 Nama di luar watchlist diperlakukan sebagai `MIDCAP_AGGRESSIVE`.
 
@@ -195,8 +209,19 @@ Jika tidak ada kandidat, bot tetap mengirim ringkasan IHSG dan pernyataan bahwa 
 
 ## Struktur
 
+## Monitor exit
+
+Jam IDX (`Asia/Jakarta`): Senin–Kamis 09:05–12:00 dan 13:30–15:50; Jumat 09:05–11:30 dan 14:00–15:50. Akhir pekan atau di luar jam itu, monitor dilewati kecuali `--force`.
+
+Untuk setiap posisi OPEN, monitor mengambil bar 5 menit (`period=5d`) dan indikator harian 3 bulan, lalu mengecek trigger berurutan: `HARD_STOP_LOSS`, `TRAILING_STOP_HIT`, `TP2_REACHED`, `TP1_REACHED`, `INTRADAY_EXHAUSTION`, `TIME_STOP`. Jika tidak ada trigger, Gemini dan Telegram tidak dipanggil. Alert memakai Gemini dengan fallback model yang sama seperti screener beli.
+
+Default `/beli` jika SL/TP tidak diisi: SL −3% bluechip / −4% midcap, atau low harian terakhir jika lebih ketat tetapi tidak lebih ketat dari −2%. TP1 +4% / +6%. TP2 +8% / +10%.
+
+## Struktur
+
 ```
 .github/workflows/idx_screener.yml
+.github/workflows/intraday_exit.yml
 .github/workflows/list_gemini_models.yml
 src/
   config.py
@@ -207,9 +232,12 @@ src/
   ai_analyst.py
   telegram_notifier.py
   db_logger.py
+  portfolio_manager.py
+  exit_monitor.py
 bot.py
 main.py
 watchlist.json
+portfolio.json
 schema.sql
 requirements.txt
 .env.example

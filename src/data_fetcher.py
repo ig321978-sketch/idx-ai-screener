@@ -54,27 +54,41 @@ def _normalize_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
-def fetch_ohlcv(ticker: str, retries: int = MAX_RETRIES) -> pd.DataFrame:
-    """Fetch 6 months of daily bars. Auto-appends .JK when missing."""
+def fetch_ohlcv(
+    ticker: str,
+    retries: int = MAX_RETRIES,
+    period: str | None = None,
+    interval: str | None = None,
+) -> pd.DataFrame:
+    """Fetch OHLCV bars. Defaults stay 6mo/1d for the buy screener. Auto-appends .JK."""
     code = normalize_ticker(ticker)
     symbol = yahoo_symbol(code)
+    resolved_period = period or YFINANCE_PERIOD
+    resolved_interval = interval or YFINANCE_INTERVAL
     last_error: Exception | None = None
 
     for attempt in range(1, retries + 1):
         try:
-            logger.info("Mengunduh %s (percobaan %s/%s)", symbol, attempt, retries)
+            logger.info(
+                "Mengunduh %s period=%s interval=%s (percobaan %s/%s)",
+                symbol,
+                resolved_period,
+                resolved_interval,
+                attempt,
+                retries,
+            )
             raw = yf.download(
                 symbol,
-                period=YFINANCE_PERIOD,
-                interval=YFINANCE_INTERVAL,
+                period=resolved_period,
+                interval=resolved_interval,
                 auto_adjust=False,
                 progress=False,
                 threads=False,
             )
             if raw is None or raw.empty:
                 history = yf.Ticker(symbol).history(
-                    period=YFINANCE_PERIOD,
-                    interval=YFINANCE_INTERVAL,
+                    period=resolved_period,
+                    interval=resolved_interval,
                     auto_adjust=False,
                 )
                 raw = history
@@ -83,7 +97,7 @@ def fetch_ohlcv(ticker: str, retries: int = MAX_RETRIES) -> pd.DataFrame:
             frame = _normalize_ohlcv(raw)
             if frame.empty or "Close" not in frame.columns:
                 raise RuntimeError(f"OHLCV tidak valid untuk {symbol}")
-            logger.info("%s: %s bar harian", symbol, len(frame))
+            logger.info("%s: %s bar (%s)", symbol, len(frame), resolved_interval)
             return frame
         except Exception as exc:  # noqa: BLE001 - keep scan alive
             last_error = exc
