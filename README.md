@@ -8,7 +8,7 @@ Proyek ini hanya untuk analisis dan notifikasi. Tidak ada eksekusi order atau tr
 
 - Data harian Yahoo Finance lewat `yfinance` (`period=6mo`, `interval=1d`). Kode tanpa `.JK` otomatis ditambah suffix.
 - Indikator ditulis tangan dengan pandas/numpy (tanpa `pandas-ta`): SMA 10, SMA 20, RSI 14 Wilder, Parabolic SAR, volume MA 20.
-- Screener dua tingkat, maksimal 7 kandidat ke Gemini `gemini-2.5-flash` (SDK resmi `google-genai`).
+- Screener dua tingkat, maksimal 7 kandidat ke Gemini `gemini-3.5-flash-lite` (SDK resmi `google-genai`).
 - CLI `main.py`, bot Telegram `bot.py`, jadwal GitHub Actions, dan logger Supabase opsional.
 
 ## Instalasi
