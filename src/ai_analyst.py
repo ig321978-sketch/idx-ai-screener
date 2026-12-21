@@ -11,6 +11,7 @@ from src.config import (
     CATEGORY_BLUECHIP,
     CATEGORY_MIDCAP,
     GEMINI_API_KEY,
+    GEMINI_FALLBACK_MODEL,
     GEMINI_MODEL,
     category_label,
     gemini_configured,
@@ -383,17 +384,42 @@ def build_prompt(
     )
 
 
-def _generate(prompt: str) -> str:
-    if not gemini_configured():
-        raise GeminiUnavailable("GEMINI_API_KEY tidak diset")
+_RETRY_STATUS_CODES = frozenset({403, 404, 429})
 
-    from google import genai
-    from google.genai import types
 
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    logger.info("Memanggil Gemini %s", GEMINI_MODEL)
+def _gemini_error_reason(exc: BaseException) -> str:
+    code = getattr(exc, "code", None)
+    status = getattr(exc, "status", None)
+    message = getattr(exc, "message", None) or str(exc)
+    prefix = code if code is not None else status
+    if prefix is not None and str(prefix) and str(prefix) not in str(message):
+        return f"{prefix}: {message}"
+    return str(message)
+
+
+def _is_gemini_api_error(exc: BaseException) -> bool:
+    """True for 404/403/429 and google.genai ClientError/APIError."""
+    try:
+        from google.genai.errors import APIError, ClientError
+    except Exception:  # noqa: BLE001
+        APIError = ()  # type: ignore[assignment]
+        ClientError = ()  # type: ignore[assignment]
+    if isinstance(exc, (APIError, ClientError)):
+        return True
+    code = getattr(exc, "code", None)
+    try:
+        if int(code) in _RETRY_STATUS_CODES:
+            return True
+    except (TypeError, ValueError):
+        pass
+    blob = f"{getattr(exc, 'status', '')} {exc}"
+    return any(str(status) in blob for status in _RETRY_STATUS_CODES)
+
+
+def _call_gemini(client: Any, types: Any, prompt: str, model: str) -> str:
+    logger.info("Memanggil Gemini %s", model)
     response = client.models.generate_content(
-        model=GEMINI_MODEL,
+        model=model,
         contents=prompt,
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_INSTRUCTION,
@@ -403,7 +429,42 @@ def _generate(prompt: str) -> str:
     text = (getattr(response, "text", None) or "").strip()
     if not text:
         raise RuntimeError("Gemini mengembalikan respons kosong")
-    return sanitize_telegram_html(text)
+    return text
+
+
+def _append_model_line(sanitized: str, model: str) -> str:
+    footer = f"<i>Model: {html.escape(model, quote=False)}</i>"
+    if sanitized:
+        return f"{sanitized}\n\n{footer}"
+    return footer
+
+
+def _generate(prompt: str) -> str:
+    if not gemini_configured():
+        raise GeminiUnavailable("GEMINI_API_KEY tidak diset")
+
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    primary = GEMINI_MODEL
+    fallback = GEMINI_FALLBACK_MODEL
+    used_model = primary
+    try:
+        text = _call_gemini(client, types, prompt, primary)
+    except Exception as exc:
+        if primary != fallback and _is_gemini_api_error(exc):
+            logger.warning(
+                "Gemini %s gagal (%s); mencoba fallback %s",
+                primary,
+                _gemini_error_reason(exc),
+                fallback,
+            )
+            text = _call_gemini(client, types, prompt, fallback)
+            used_model = fallback
+        else:
+            raise
+    return _append_model_line(sanitize_telegram_html(text), used_model)
 
 
 def analyze_candidates(

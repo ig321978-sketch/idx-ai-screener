@@ -11,13 +11,13 @@ Proyek ini hanya untuk analisis dan notifikasi. Tidak ada eksekusi order atau tr
 - Watchlist 30 nama dalam dua kategori: `liquid_bluechip` dan `midcap_aggressive`.
 - Filter likuiditas: blue-chip minimal Rp20 miliar, midcap minimal Rp5 miliar nilai transaksi harian.
 - Berita Google News RSS bahasa Indonesia untuk kandidat dan IHSG.
-- Screener dua tingkat per kategori, maksimal 7 kandidat ke Gemini `gemini-3.5-flash-lite` (SDK resmi `google-genai`).
+- Screener dua tingkat per kategori, maksimal 7 kandidat ke Gemini `gemini-4-neon`, dengan fallback `gemini-3.5-flash-lite` (SDK resmi `google-genai`).
 - Laporan Telegram memakai rekomendasi **BUY ON CLOSE**, **BUY ON WEAKNESS**, **WAIT & SEE**, atau **HINDARI**.
 - CLI `main.py`, bot Telegram `bot.py`, jadwal GitHub Actions, dan logger Supabase opsional.
 
 ## Model Gemini
 
-Spesifikasi awal menyebut `gemini-2.5-flash`. Kunci API pengguna ini sudah mengembalikan **404** karena model itu tidak lagi tersedia untuk pengguna baru. Default produksi adalah `gemini-3.5-flash-lite`. Variabel `GEMINI_MODEL` bersifat opsional: jika kosong atau tidak di-set, konfigurasi memakai default itu.
+Default primer adalah `gemini-4-neon`. Jika panggilan itu gagal dengan error API (404, 403, 429, atau `ClientError`/`APIError` dari `google-genai`), analis mencoba `gemini-3.5-flash-lite`. Variabel `GEMINI_MODEL` dan `GEMINI_FALLBACK_MODEL` bersifat opsional: nilai kosong atau hanya spasi tidak menimpa default. Laporan Telegram yang berhasil ditutup dengan baris model yang menjawab, misalnya `<i>Model: gemini-4-neon</i>`.
 
 ## Instalasi
 
@@ -37,7 +37,8 @@ Isi `.env` sesuai kebutuhan. Jangan commit file `.env`.
 | Variabel | Wajib? | Keterangan |
 | --- | --- | --- |
 | `GEMINI_API_KEY` | Untuk analisis AI | Jika kosong, dry-run tetap mencetak indikator dan berita, lalu memakai fallback deterministik. |
-| `GEMINI_MODEL` | Opsional | Nama model Gemini. Jika kosong atau tidak di-set, dipakai `gemini-3.5-flash-lite`. |
+| `GEMINI_MODEL` | Opsional | Nama model Gemini primer. Jika kosong atau tidak di-set, dipakai `gemini-4-neon`. |
+| `GEMINI_FALLBACK_MODEL` | Opsional | Model cadangan jika primer gagal. Jika kosong atau tidak di-set, dipakai `gemini-3.5-flash-lite`. |
 | `TELEGRAM_TOKEN` | Untuk kirim notifikasi / bot | Token bot Telegram. |
 | `TELEGRAM_CHAT_ID` | Untuk kirim notifikasi / bot | Chat yang diizinkan. Bot menolak chat lain. |
 | `SUPABASE_URL` | Opsional | Jika kosong bersama `SUPABASE_KEY`, logger database dilewati. |
@@ -50,13 +51,14 @@ Jalankan `schema.sql` di SQL editor Supabase sebelum mengaktifkan logger. Unique
 Di repository: **Settings → Secrets and variables → Actions**, tambahkan:
 
 - `GEMINI_API_KEY`
-- `GEMINI_MODEL` (opsional; jika tidak di-set atau kosong, dipakai `gemini-3.5-flash-lite`)
+- `GEMINI_MODEL` (opsional; jika tidak di-set atau kosong, dipakai `gemini-4-neon`)
+- `GEMINI_FALLBACK_MODEL` (opsional; jika tidak di-set atau kosong, dipakai `gemini-3.5-flash-lite`)
 - `TELEGRAM_TOKEN`
 - `TELEGRAM_CHAT_ID`
 - `SUPABASE_URL` (boleh kosong)
 - `SUPABASE_KEY` (boleh kosong)
 
-Workflow `.github/workflows/idx_screener.yml` memakai Python 3.11, memasang `requirements.txt`, lalu menjalankan `python main.py`.
+Workflow `.github/workflows/idx_screener.yml` memakai Python 3.11, memasang `requirements.txt`, lalu menjalankan `python main.py`. Workflow `.github/workflows/list_gemini_models.yml` hanya `workflow_dispatch`: ia memanggil `client.models.list()` dan mencetak nama model yang mendukung `generateContent`, tanpa menampilkan kunci API.
 
 Jadwal (hari bursa Senin–Jumat):
 
@@ -195,6 +197,7 @@ Jika tidak ada kandidat, bot tetap mengirim ringkasan IHSG dan pernyataan bahwa 
 
 ```
 .github/workflows/idx_screener.yml
+.github/workflows/list_gemini_models.yml
 src/
   config.py
   data_fetcher.py
