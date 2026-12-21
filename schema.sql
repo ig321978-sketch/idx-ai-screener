@@ -1,10 +1,11 @@
 -- Supabase / Postgres schema for IDX screener signals.
--- Unique (ticker, signal_date) prevents duplicate inserts in the same session.
+-- Unique (signal_date, ticker) prevents duplicate inserts in the same session.
 
 create table if not exists stock_signals (
   id bigint generated always as identity primary key,
   signal_date date not null,
   ticker text not null,
+  category text,
   tier integer,
   close_price numeric,
   ma10 numeric,
@@ -12,10 +13,20 @@ create table if not exists stock_signals (
   sar_value numeric,
   rsi14 numeric,
   vol_ratio numeric,
+  tx_value_bn numeric,
+  ai_recommendation text,
   ai_summary text,
   created_at timestamptz not null default now(),
-  unique (ticker, signal_date)
+  unique (signal_date, ticker)
 );
+
+-- Expand an existing table created by the previous schema.
+alter table stock_signals add column if not exists category text;
+alter table stock_signals add column if not exists tx_value_bn numeric;
+alter table stock_signals add column if not exists ai_recommendation text;
+
+create unique index if not exists stock_signals_signal_date_ticker_uidx
+  on stock_signals (signal_date, ticker);
 
 create index if not exists stock_signals_signal_date_idx
   on stock_signals (signal_date desc);
