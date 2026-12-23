@@ -13,17 +13,25 @@ on:
     - cron: "13 8 * * 1-5" # 15:13 WIB
     - cron: "43 8 * * 1-5" # 15:43 WIB, cadangan jika run sebelumnya gagal
   workflow_dispatch:
+    inputs:
+      laporan_sore:
+        description: "Laporan sore resmi: tunggu 15:25 WIB, data hari ini saja, sekali per hari"
+        type: boolean
+        default: false
 
 # Run terjadwal antre satu per satu supaya laporan tidak terkirim dua kali.
-# Run manual punya grup sendiri, jadi tidak ikut menunggu.
+# Pemicu luar memakai input laporan_sore dan ikut antrean yang sama.
+# Run manual biasa punya grup sendiri, jadi tidak ikut menunggu.
 concurrency:
-  group: idx-screener-${{ github.event_name }}
+  group: idx-screener-${{ (github.event_name == 'schedule' || inputs.laporan_sore) && 'laporan-sore' || 'manual' }}
   cancel-in-progress: false
 
 jobs:
   screen:
     runs-on: ubuntu-latest
     timeout-minutes: 300
+    env:
+      LAPORAN_SORE: ${{ github.event_name == 'schedule' || inputs.laporan_sore }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -35,7 +43,7 @@ jobs:
 
       - name: Check report window
         id: window
-        if: github.event_name == 'schedule'
+        if: env.LAPORAN_SORE == 'true'
         run: python -m src.report_schedule check
 
       - name: Check whether today's report was sent
@@ -48,7 +56,7 @@ jobs:
           lookup-only: true
 
       - name: Install dependencies
-        if: github.event_name != 'schedule' || (steps.window.outputs.run == 'true' && steps.sent.outputs.cache-hit != 'true')
+        if: env.LAPORAN_SORE != 'true' || (steps.window.outputs.run == 'true' && steps.sent.outputs.cache-hit != 'true')
         run: pip install -r requirements.txt
 
       - name: Wait until 15:25 WIB
@@ -58,7 +66,7 @@ jobs:
 
       - name: Run screener
         id: screener
-        if: github.event_name != 'schedule' || steps.wait.outputs.run == 'true'
+        if: env.LAPORAN_SORE != 'true' || steps.wait.outputs.run == 'true'
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || 'gemini-4-neon' }}
@@ -67,14 +75,14 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-        run: python main.py ${{ github.event_name == 'schedule' && '--scheduled' || '' }}
+        run: python main.py ${{ env.LAPORAN_SORE == 'true' && '--scheduled' || '' }}
 
       - name: Mark today's report as sent
-        if: github.event_name == 'schedule' && steps.screener.outcome == 'success'
+        if: env.LAPORAN_SORE == 'true' && steps.screener.outcome == 'success'
         run: date -u > .report-sent
 
       - name: Save sent marker
-        if: github.event_name == 'schedule' && steps.screener.outcome == 'success'
+        if: env.LAPORAN_SORE == 'true' && steps.screener.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: .report-sent
