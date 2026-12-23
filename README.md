@@ -7,7 +7,7 @@ Proyek ini hanya untuk analisis dan notifikasi. Tidak ada eksekusi order atau tr
 ## Fitur
 
 - Data harian Yahoo Finance lewat `yfinance` (`period=6mo`, `interval=1d`). Kode tanpa `.JK` otomatis ditambah suffix.
-- Indikator ditulis tangan dengan pandas/numpy (tanpa `pandas-ta`): EMA 5, EMA 10, SMA 20, Parabolic SAR, RSI 14 Wilder, ATR 14 Wilder, volume MA 10, nilai transaksi, close strength.
+- Indikator ditulis tangan dengan pandas/numpy (tanpa `pandas-ta`): EMA 5, EMA 10, EMA 20, SMA 20, Parabolic SAR, RSI 14 Wilder, ATR 14 Wilder, volume MA 10 dan MA 20, nilai transaksi, close strength.
 - Watchlist 115 nama dalam dua kategori: `liquid_bluechip` dan `midcap_aggressive`.
 - Monitor posisi OPEN: alert jual intraday dari `portfolio.json`, dengan sinkron Supabase opsional ke tabel `active_positions`.
 - Filter likuiditas: blue-chip minimal Rp20 miliar, midcap minimal Rp5 miliar nilai transaksi harian.
@@ -139,16 +139,19 @@ Nama di luar watchlist diperlakukan sebagai `MIDCAP_AGGRESSIVE`.
 
 Semua dihitung di `src/indicators.py`.
 
-- **EMA 5 / EMA 10**: exponential moving average `span=N`, `adjust=False`.
+- **EMA 5 / EMA 10 / EMA 20**: exponential moving average `span=N`, `adjust=False`.
 - **SMA 20**: rata-rata sederhana harga penutupan 20 bar.
 - **RSI 14 Wilder**: rata-rata gain/loss pertama adalah SMA dari 14 perubahan pertama; berikutnya `avg = (prev_avg * 13 + current) / 14`.
 - **ATR 14 Wilder**: true range memakai close sebelumnya. ATR pertama adalah SMA dari 14 true range pertama; berikutnya smoothing Wilder. **atr_pct** = ATR / close × 100.
 - **Parabolic SAR**: aturan Wilder/TradingView, AF awal 0.02, kenaikan 0.02, maksimum 0.20. Diinisialisasi dari dua bar pertama. `sar_bullish` benar jika SAR di bawah close. `sar_just_flipped` benar jika SAR berbalik bullish dalam 1–3 bar terakhir.
 - **Volume MA 10** dan **vol_ratio_10** = volume hari ini / MA volume 10.
+- **Volume MA 20** dan **vol_ratio_20** = volume hari ini / MA volume 20. Rasio ini yang dipakai screener.
 - **tx_value_idr** = close × volume. **tx_value_bn** = nilai itu dalam miliar rupiah, dibulatkan 2 desimal.
 - **dist_from_ema5_pct** = `(close - ema5) / ema5 × 100`.
 - **close_strength** = `(close - low) / (high - low)`, atau 0 jika high = low. **close_strength_pct** = close_strength × 100.
 - **high_5d / high_10d / low_5d**: high tertinggi 5/10 bar dan low terendah 5 bar, **termasuk** bar terbaru.
+- **breakout_10d**: close di atas high tertinggi 10 bar **sebelum** bar terbaru.
+- **ema20_bounce**: low menyentuh area EMA20 (maksimal 1% di atasnya), lalu close di atas EMA20 dan di atas open.
 - **upper_shadow_ratio**: `(high - max(open, close)) / (high - low)`, atau 0 jika high = low.
 - **category**: `BLUECHIP` atau `MIDCAP_AGGRESSIVE`.
 
@@ -156,33 +159,31 @@ Semua dihitung di `src/indicators.py`.
 
 Prioritas: `EMA_GOLDEN_CROSS`, lalu `MOMENTUM_ALIGNED`, lalu `BREAKOUT_MA`.
 
-- **EMA_GOLDEN_CROSS**: EMA5 memotong ke atas EMA10 hari ini (`ema5_prev <= ema10_prev` dan `ema5 > ema10`).
-- **MOMENTUM_ALIGNED**: `close > ema5 > ema10` dan `close > ma20`.
-- **BREAKOUT_MA**: `close > ema5` dan `close > ma20`, `ema5 < ema10`, dan EMA5 sedang naik (`ema5 > ema5_prev`) sehingga mendekati EMA10 dari bawah.
-- **BEARISH**: `close < ma20`, atau `ema5 < ema10` dengan struktur lemah.
-- **CONSOLIDATION**: kasus campuran lainnya.
+- **EMA_GOLDEN_CROSS**: EMA5 memotong ke atas EMA20 hari ini dan close di atas EMA20.
+- **MOMENTUM_ALIGNED**: `close > ema5 > ema20`.
+- **BREAKOUT_MA**: close di atas EMA5 dan EMA20, EMA5 masih di bawah EMA20 tetapi naik.
+- **BEARISH**: `close < ema20` atau `ema5 < ema20`.
+- **CONSOLIDATION**: sisanya, terutama pullback di antara EMA20 dan EMA5 saat tren naik.
 
 ## Aturan screener
 
-Syarat bersama pemindaian otomatis: `sar_bullish`, `close > ma20`, `close > ema5`, (`ema5 > ema10` atau `EMA_GOLDEN_CROSS`), dan `close_strength >= 0.65`. Nama yang gagal syarat ini, atau di bawah ambang likuiditas, tidak masuk kandidat.
+Syarat bersama pemindaian otomatis: `sar_bullish`, `close > ema20`, `ema5 > ema20`, `50 <= rsi14 <= 70`, dan `close_strength >= 0.65`. Nama yang gagal syarat ini, atau di bawah ambang likuiditas, tidak masuk kandidat.
+
+Tier 1 jika `vol_ratio_20 >= 1.5` **dan** ada pemicu entry (`breakout_10d` atau `ema20_bounce`). Selain itu Tier 2, dengan flag `NEEDS_VOLUME_CONFIRMATION` dan/atau `NO_ENTRY_TRIGGER`.
 
 **liquid_bluechip** — `tx_value_idr >= 20_000_000_000`
 
 - `1.0 <= pct_change <= 7.0`
 - `dist_from_ema5_pct <= 5.0`
-- `50 <= rsi14 <= 70`
-- Tier 1 jika `vol_ratio_10 >= 1.3`, selain itu Tier 2 + `NEEDS_VOLUME_CONFIRMATION`
 
 **midcap_aggressive** — `tx_value_idr >= 5_000_000_000`
 
 - `1.5 <= pct_change <= 10.0`
 - `dist_from_ema5_pct <= 7.0`
-- `52 <= rsi14 <= 74`
-- Tier 1 jika `vol_ratio_10 >= 1.5`, selain itu Tier 2 + `NEEDS_VOLUME_CONFIRMATION`
 
-Flag risiko analisis manual: `LOW_LIQUIDITY` jika nilai transaksi di bawah ambang kategori; `OVEREXTENDED` jika jarak ke EMA5 melebihi batas kategori; `WEAK_CLOSE` jika `close_strength < 0.65`; `HIGH_UPPER_SHADOW` jika `upper_shadow_ratio >= 0.40`.
+Flag risiko analisis manual: `LOW_LIQUIDITY` jika nilai transaksi di bawah ambang kategori; `OVEREXTENDED` jika jarak ke EMA5 melebihi batas kategori; `WEAK_CLOSE` jika `close_strength < 0.65`; `HIGH_UPPER_SHADOW` jika `upper_shadow_ratio >= 0.40`; `RSI_OUT_OF_RANGE` jika RSI di luar 50-70.
 
-Skor komposit: +2.0 jika Tier 1, plus `min(vol_ratio_10, 3.0)`, plus `close_strength`, +1.0 jika SAR baru flip, +1.5 untuk `EMA_GOLDEN_CROSS`, +1.0 untuk `MOMENTUM_ALIGNED`, +0.7 untuk `BREAKOUT_MA`. Urutan: skor menurun, lalu Tier 1 di atas Tier 2 jika skor seri. Paling banyak 7 kandidat dikirim ke berita dan Gemini.
+Skor komposit: +2.0 jika Tier 1, plus `min(vol_ratio_20, 3.0)`, plus `close_strength`, +1.0 jika SAR baru flip, +1.5 untuk `EMA_GOLDEN_CROSS`, +1.0 untuk `MOMENTUM_ALIGNED`, +0.7 untuk `BREAKOUT_MA`. Urutan: skor menurun, lalu Tier 1 di atas Tier 2 jika skor seri. Paling banyak 7 kandidat dikirim ke berita dan Gemini.
 
 ## Berita
 
@@ -200,8 +201,8 @@ Peran analis: Short-Term Momentum & BSJP, horizon 1–5 hari bursa, anti-FOMO.
 1. Sentimen IHSG, 1–2 kalimat.
 2. Setiap kandidat: nomor, ticker, `[BLUE-CHIP]` atau `[LAPIS 2 - AGRESIF]`, close, %, tier, rekomendasi `BUY ON CLOSE` / `BUY ON WEAKNESS` / `WAIT & SEE` / `HINDARI`.
 3. Sentimen berita Positif / Netral / Negatif, atau kalimat persis: `Tidak ada katalis berita signifikan dalam 5 hari terakhir; pergerakan murni teknikal.`
-4. Bacaan teknikal EMA5/EMA10/SMA20, SAR, RSI, ATR, close strength, `vol_ratio_10`, `tx_value_bn`.
-5. Rencana trading: entry close 15:40–15:50 atau pullback ke EMA5; TP1 1–2 hari +3 sampai +5% atau `high_5d`; TP2 3–5 hari +6 sampai +10% atau `high_10d`; stop ketat dari low hari ini, EMA5, atau maksimal −3% bluechip / −4% midcap (bukan SMA20 jika terlalu lebar); R:R; time-stop hari 3–5 jika sideways.
+4. Bacaan teknikal EMA5/EMA20, SAR, RSI, ATR, close strength, `vol_ratio_20`, pemicu entry, `tx_value_bn`.
+5. Rencana trading: entry close 15:40–15:50 atau pullback ke EMA20; stop 1,5 ATR, diperketat ke 3% bluechip / 4% midcap jika lebih lebar, tetapi tidak lebih dekat dari 1 ATR; TP1 1,5 kali dan TP2 2,5 kali jarak stop; keluar di hari ke-5 jika belum bergerak.
 6. Catatan risiko untuk volume tipis, close lemah, overextended, upper shadow panjang, `LOW_LIQUIDITY`. Midcap: ukuran posisi lebih kecil.
 7. Berita negatif kuat (suspensi, rugi besar, gagal bayar, gugatan) menurunkan rekomendasi ke `WAIT & SEE` atau `HINDARI`.
 8. Penutup: cek Bid-Offer dan Broker Summary di Stockbit sebelum 15:50 WIB.
@@ -216,7 +217,9 @@ Jam IDX (`Asia/Jakarta`): Senin–Kamis 09:05–12:00 dan 13:30–15:50; Jumat 0
 
 Untuk setiap posisi OPEN, monitor mengambil bar 5 menit (`period=5d`) dan indikator harian 3 bulan, lalu mengecek trigger berurutan: `HARD_STOP_LOSS`, `TRAILING_STOP_HIT`, `TP2_REACHED`, `TP1_REACHED`, `INTRADAY_EXHAUSTION`, `TIME_STOP`. Jika tidak ada trigger, Gemini dan Telegram tidak dipanggil. Alert memakai Gemini dengan fallback model yang sama seperti screener beli.
 
-Default `/beli` jika SL/TP tidak diisi: SL −3% bluechip / −4% midcap, atau low harian terakhir jika lebih ketat tetapi tidak lebih ketat dari −2%. TP1 +4% / +6%. TP2 +8% / +10%.
+`TIME_STOP` aktif mulai 5 hari kerja setelah tanggal beli, sesudah 14:30 WIB, jika PnL masih +2% atau kurang (termasuk rugi yang belum kena stop).
+
+Default `/beli` jika SL/TP tidak diisi: SL memakai aturan ATR yang sama dengan rencana trading; jika ATR tidak tersedia, −3% bluechip / −4% midcap. TP1 dan TP2 adalah 1,5 dan 2,5 kali jarak SL. Posisi lama di `portfolio.json` tidak diubah.
 
 ## Struktur
 
@@ -229,6 +232,7 @@ src/
   data_fetcher.py
   indicators.py
   screener.py
+  swing_rules.py
   news_fetcher.py
   ai_analyst.py
   telegram_notifier.py

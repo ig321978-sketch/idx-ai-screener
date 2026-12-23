@@ -84,10 +84,12 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     text = (
         "<b>IDX Short-Term Momentum Bot</b>\n"
-        "Strategi 1-5 hari bursa (BSJP): cari momentum EMA5/EMA10, SAR bullish, "
-        "close kuat, dan volume. Anti-FOMO: jangan kejar harga yang sudah jauh "
-        "dari EMA5. Entry di pre-close 15:40-15:50 WIB atau pullback ke EMA5. "
-        "Stop ketat, TP1 1-2 hari, TP2 3-5 hari, time-stop jika sideways.\n"
+        "Strategi 1-5 hari bursa (BSJP): cari tren EMA5 di atas EMA20, "
+        "RSI 50-70, volume minimal 1,5x rata-rata 20 hari, dan breakout atau "
+        "pantulan dari EMA20. Anti-FOMO: jangan kejar harga yang sudah jauh "
+        "dari EMA5. Entry di pre-close 15:40-15:50 WIB atau pullback ke EMA20. "
+        "Stop 1-1,5 ATR, TP1 1,5x dan TP2 2,5x jarak stop, keluar di hari ke-5 "
+        "jika belum bergerak.\n"
         "/analisa &lt;KODE&gt; — indikator + berita + analisis satu saham "
         "(tetap jalan meski tidak lolos filter; flag risiko dilampirkan)\n"
         "/scan — pindai watchlist momentum 1-5 hari\n"

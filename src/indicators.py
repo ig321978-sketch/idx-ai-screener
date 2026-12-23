@@ -1,7 +1,7 @@
 """Hand-written short-term momentum indicators (pandas/numpy only).
 
-EMA 5 / EMA 10, SMA 20, Parabolic SAR (step 0.02, max 0.20), Wilder RSI 14,
-Wilder ATR 14, and Volume MA 10. pandas-ta is not used.
+EMA 5 / EMA 10 / EMA 20, SMA 20, Parabolic SAR (step 0.02, max 0.20), Wilder RSI 14,
+Wilder ATR 14, and Volume MA 10 / 20. pandas-ta is not used.
 """
 
 from __future__ import annotations
@@ -12,6 +12,8 @@ import numpy as np
 import pandas as pd
 
 MIN_BARS = 30
+BREAKOUT_BARS = 10
+PULLBACK_TOLERANCE = 0.01
 
 MA_EMA_GOLDEN_CROSS = "EMA_GOLDEN_CROSS"
 MA_MOMENTUM_ALIGNED = "MOMENTUM_ALIGNED"
@@ -178,29 +180,26 @@ def parabolic_sar(
 def classify_ma_status(
     close: float,
     ema5: float,
-    ema10: float,
-    ma20: float,
+    ema20: float,
     ema5_prev: float,
-    ema10_prev: float,
+    ema20_prev: float,
 ) -> str:
-    """Classify short-term EMA / SMA structure.
+    """Classify the EMA5 / EMA20 structure.
 
-    EMA_GOLDEN_CROSS: EMA5 crossed above EMA10 on this bar
-        (ema5_prev <= ema10_prev and ema5 > ema10).
-    MOMENTUM_ALIGNED: close > ema5 > ema10 and close > ma20.
-    BREAKOUT_MA: close > ema5 and close > ma20, ema5 < ema10, and EMA5 is
-        rising (ema5 > ema5_prev), so EMA5 is approaching EMA10 from below.
-    EMA_GOLDEN_CROSS has priority, then MOMENTUM_ALIGNED, then BREAKOUT_MA.
-    BEARISH: close < ma20, or ema5 < ema10 with weak structure.
-    CONSOLIDATION: remaining mixed cases.
+    EMA_GOLDEN_CROSS: EMA5 crossed above EMA20 on this bar.
+    MOMENTUM_ALIGNED: close > ema5 > ema20.
+    BREAKOUT_MA: close above both EMAs, EMA5 still below EMA20 but rising.
+    BEARISH: close < ema20 or ema5 < ema20.
+    CONSOLIDATION: the rest, mainly a pullback between EMA20 and EMA5 in an
+        uptrend.
     """
-    if ema5_prev <= ema10_prev and ema5 > ema10:
+    if close > ema20 and ema5_prev <= ema20_prev and ema5 > ema20:
         return MA_EMA_GOLDEN_CROSS
-    if close > ema5 > ema10 and close > ma20:
+    if close > ema5 > ema20:
         return MA_MOMENTUM_ALIGNED
-    if close > ema5 and close > ma20 and ema5 < ema10 and ema5 > ema5_prev:
+    if close > ema5 and close > ema20 and ema5 < ema20 and ema5 > ema5_prev:
         return MA_BREAKOUT_MA
-    if close < ma20 or ema5 < ema10:
+    if close < ema20 or ema5 < ema20:
         return MA_BEARISH
     return MA_CONSOLIDATION
 
@@ -262,11 +261,13 @@ def compute_indicators(
 
     ema5 = ema(close, 5)
     ema10 = ema(close, 10)
+    ema20 = ema(close, 20)
     ma20 = sma(close, 20)
     rsi = rsi_wilder(close, 14)
     atr = atr_wilder(high, low, close, 14)
     sar = parabolic_sar(high, low, close)
     vol_ma10 = sma(volume, 10)
+    vol_ma20 = sma(volume, 20)
 
     last = frame.index[-1]
     prev_close = _safe_float(close.iloc[-2])
@@ -279,12 +280,15 @@ def compute_indicators(
     last_ema10 = _safe_float(ema10.iloc[-1])
     prev_ema5 = _safe_float(ema5.iloc[-2])
     prev_ema10 = _safe_float(ema10.iloc[-2])
+    last_ema20 = _safe_float(ema20.iloc[-1])
+    prev_ema20 = _safe_float(ema20.iloc[-2])
     last_ma20 = _safe_float(ma20.iloc[-1])
     last_rsi = _safe_float(rsi.iloc[-1])
     prev_rsi = _safe_float(rsi.iloc[-2])
     last_atr = _safe_float(atr.iloc[-1])
     last_sar = _safe_float(sar.iloc[-1])
     last_vol_ma = _safe_float(vol_ma10.iloc[-1])
+    last_vol_ma20 = _safe_float(vol_ma20.iloc[-1])
 
     needed = [
         last_close,
@@ -295,11 +299,14 @@ def compute_indicators(
         last_ema10,
         prev_ema5,
         prev_ema10,
+        last_ema20,
+        prev_ema20,
         last_ma20,
         last_rsi,
         last_atr,
         last_sar,
         last_vol_ma,
+        last_vol_ma20,
         last_volume,
     ]
     if any(v is None for v in needed):
@@ -310,6 +317,7 @@ def compute_indicators(
         pct_change = (last_close - prev_close) / prev_close * 100.0
 
     vol_ratio_10 = (last_volume / last_vol_ma) if last_vol_ma else 0.0
+    vol_ratio_20 = (last_volume / last_vol_ma20) if last_vol_ma20 else 0.0
     sar_bullish_series = sar < close
     sar_bullish = bool(last_sar < last_close)
 
@@ -324,6 +332,14 @@ def compute_indicators(
 
     high_5d = float(frame.iloc[-5:]["High"].max())
     high_10d = float(frame.iloc[-10:]["High"].max())
+    prior_high_10d = float(high.iloc[-BREAKOUT_BARS - 1 : -1].max())
+    breakout_10d = last_close > prior_high_10d
+    # Low menyentuh area EMA20, lalu ditutup di atasnya dengan candle hijau.
+    ema20_bounce = (
+        last_low <= last_ema20 * (1.0 + PULLBACK_TOLERANCE)
+        and last_close > last_ema20
+        and last_close > last_open
+    )
     low_5d = float(frame.iloc[-5:]["Low"].min())
 
     date_value = last
@@ -333,7 +349,7 @@ def compute_indicators(
         date_str = str(date_value)[:10]
 
     ma_status = classify_ma_status(
-        last_close, last_ema5, last_ema10, last_ma20, prev_ema5, prev_ema10
+        last_close, last_ema5, last_ema20, prev_ema5, prev_ema20
     )
     strength = close_strength_value(last_high, last_low, last_close)
     dist_from_ema5_pct = (
@@ -356,6 +372,7 @@ def compute_indicators(
         "ema10": last_ema10,
         "ema5_prev": prev_ema5,
         "ema10_prev": prev_ema10,
+        "ema20": last_ema20,
         "ma20": last_ma20,
         "ma_status": ma_status,
         "dist_from_ema5_pct": dist_from_ema5_pct,
@@ -374,9 +391,14 @@ def compute_indicators(
         "volume": last_volume,
         "vol_ma10": last_vol_ma,
         "vol_ratio_10": vol_ratio_10,
+        "vol_ma20": last_vol_ma20,
+        "vol_ratio_20": vol_ratio_20,
         "tx_value_idr": tx_value_idr,
         "tx_value_bn": tx_value_bn,
         "high_5d": high_5d,
         "high_10d": high_10d,
         "low_5d": low_5d,
+        "prior_high_10d": prior_high_10d,
+        "breakout_10d": breakout_10d,
+        "ema20_bounce": ema20_bounce,
     }

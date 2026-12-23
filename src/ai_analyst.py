@@ -16,6 +16,7 @@ from src.config import (
     category_label,
     gemini_configured,
 )
+from src.swing_rules import RSI_MAX, RSI_MIN, VOL_RATIO_MIN, atr_stop, risk_targets
 from src.telegram_notifier import sanitize_telegram_html
 
 logger = logging.getLogger(__name__)
@@ -35,15 +36,13 @@ NO_NEWS_SENTENCE = (
 )
 
 FLAG_NEEDS_VOLUME = "NEEDS_VOLUME_CONFIRMATION"
+FLAG_NO_ENTRY_TRIGGER = "NO_ENTRY_TRIGGER"
 FLAG_LOW_LIQUIDITY = "LOW_LIQUIDITY"
 FLAG_OVEREXTENDED = "OVEREXTENDED"
 FLAG_WEAK_CLOSE = "WEAK_CLOSE"
 FLAG_HIGH_UPPER_SHADOW = "HIGH_UPPER_SHADOW"
 TIER_1 = 1
 TIER_2 = 2
-MA_BEARISH = "BEARISH"
-MA_CONSOLIDATION = "CONSOLIDATION"
-MA_EMA_GOLDEN_CROSS = "EMA_GOLDEN_CROSS"
 CLOSE_STRENGTH_MIN = 0.65
 HIGH_UPPER_SHADOW_MIN = 0.40
 
@@ -55,14 +54,14 @@ NEGATIVE_NEWS_RE = re.compile(
 
 SYSTEM_INSTRUCTION = """
 Anda adalah analis Short-Term Momentum & BSJP untuk saham BEI/IDX.
-Horizon holding 1-5 hari bursa. Anti-FOMO: jangan kejar harga yang sudah
+Swing dengan holding maksimal 5 hari bursa. Anti-FOMO: jangan kejar harga yang sudah
 overextended. Pahami fraksi harga IDX dan likuiditas. Jangan memakai bahasa hype.
 Gunakan hanya data yang diberikan. Jangan mengarang angka, harga, atau berita.
 Keluarkan HTML Telegram saja: <b>, <i>, dan <code>. Jangan pakai Markdown.
 Jangan pakai tag lain seperti <br>, <p>, <ul>, <li>, <div>, atau tag kosong <>.
 Jangan tulis karakter <, >, atau & secara mentah di luar tag. Untuk perbandingan
-tulis kata "di bawah" atau "di atas", misalnya "vol ratio di bawah 1.3",
-bukan "vol ratio < 1.3".
+tulis kata "di bawah" atau "di atas", misalnya "vol ratio di bawah 1.5",
+bukan "vol ratio < 1.5".
 
 Struktur laporan Telegram HTML:
 1. Sentimen IHSG dalam 1-2 kalimat, berdasarkan berita IHSG yang diberikan.
@@ -71,15 +70,14 @@ Struktur laporan Telegram HTML:
    - rekomendasi tepat salah satu: BUY ON CLOSE, BUY ON WEAKNESS, WAIT & SEE, HINDARI
    - sentimen berita: Positif, Netral, atau Negatif. Jika tidak ada berita, tulis
      persis: Tidak ada katalis berita signifikan dalam 5 hari terakhir; pergerakan murni teknikal.
-   - bacaan teknikal: EMA5, EMA10, SMA20, SAR, RSI, ATR, close_strength,
-     vol_ratio_10, tx_value_bn, jarak ke EMA5
-   - rencana trading 1-5 hari:
-     entry close 15:40-15:50 WIB atau pullback ke EMA5;
-     TP1 1-2 hari, +3 sampai +5% atau high_5d;
-     TP2 3-5 hari, +6 sampai +10% atau high_10d;
-     stop ketat dari low hari ini, EMA5, atau maksimal -3% bluechip / -4% midcap.
-     Jangan pakai SMA20 jika stop itu terlalu lebar.
-     Sertakan perkiraan R:R dan time-stop hari 3-5 jika harga sideways.
+   - bacaan teknikal: EMA5, EMA20, SAR, RSI, ATR, close_strength,
+     vol_ratio_20, pemicu entry, tx_value_bn, jarak ke EMA5
+   - rencana trading maksimal 5 hari bursa, salin angka dari "Rencana acuan":
+     entry close 15:40-15:50 WIB atau pullback ke EMA20;
+     stop loss berbasis ATR (1 sampai 1.5 ATR di bawah entry);
+     TP1 1.5 kali jarak stop, TP2 2.5 kali jarak stop.
+     Jangan mengganti angka stop atau target dengan hitungan sendiri.
+     Sertakan R:R dan time-stop: keluar di hari ke-5 jika harga belum bergerak.
    - catatan risiko jika volume tipis, close lemah, overextended, upper shadow
      panjang, atau LOW_LIQUIDITY. Untuk midcap agresif, sarankan ukuran posisi
      lebih kecil.
@@ -155,95 +153,56 @@ def has_strong_negative_news(row: dict[str, Any]) -> bool:
     return False
 
 
-def max_stop_pct(category: str) -> float:
-    return 3.0 if category == CATEGORY_BLUECHIP else 4.0
-
-
 def trading_plan(row: dict[str, Any]) -> dict[str, Any]:
-    """Deterministic 1-5 day plan from supplied prices. Does not invent levels."""
+    """Deterministic 5-day plan: ATR stop, targets as multiples of the risk."""
     close = _as_float(row.get("close")) or 0.0
-    low = _as_float(row.get("low")) or close
-    ema5 = _as_float(row.get("ema5")) or close
-    high_5d = _as_float(row.get("high_5d")) or close
-    high_10d = _as_float(row.get("high_10d")) or close
+    atr = _as_float(row.get("atr14")) or 0.0
     category = str(row.get("category") or CATEGORY_MIDCAP)
-    stop_pct = max_stop_pct(category)
-    floor = close * (1.0 - stop_pct / 100.0) if close else 0.0
-
-    tight_levels = [level for level in (low, ema5) if 0 < level < close]
-    if tight_levels:
-        stop = max(tight_levels)
-        if stop < floor:
-            stop = floor
-    else:
-        stop = floor
-
-    tp1_pct = close * 1.04
-    tp2_pct = close * 1.08
-    tp1 = high_5d if high_5d > close else tp1_pct
-    if tp1 > close * 1.05:
-        tp1 = close * 1.05
-    if tp1 < close * 1.03:
-        tp1 = close * 1.03
-    tp2 = high_10d if high_10d > tp1 else tp2_pct
-    if tp2 > close * 1.10:
-        tp2 = close * 1.10
-    if tp2 < close * 1.06:
-        tp2 = close * 1.06
-
-    risk = close - stop if close and stop < close else 0.0
-    reward = tp1 - close if tp1 > close else 0.0
-    rr = (reward / risk) if risk else 0.0
+    stop = atr_stop(close, atr, category)
+    tp1, tp2 = risk_targets(close, stop)
+    risk = close - stop
     return {
         "entry_close": close,
-        "entry_pullback": ema5,
+        "entry_pullback": _as_float(row.get("ema20")) or close,
         "tp1": tp1,
         "tp2": tp2,
         "stop": stop,
-        "stop_pct": stop_pct,
-        "rr": rr,
+        "stop_pct": (risk / close * 100.0) if close else 0.0,
+        "stop_atr": (risk / atr) if atr else 0.0,
+        "rr": ((tp1 - close) / risk) if risk else 0.0,
     }
+
+
+def entry_trigger_text(row: dict[str, Any]) -> str:
+    triggers = []
+    if row.get("breakout_10d"):
+        triggers.append("breakout high 10 hari")
+    if row.get("ema20_bounce"):
+        triggers.append("pantulan dari EMA20")
+    return " dan ".join(triggers) or "belum ada"
 
 
 def _weak_or_conflicting_reason(row: dict[str, Any]) -> str | None:
     """Return a skip reason when SAR, EMA, or close structure is weak or mixed."""
     sar_bullish = bool(row.get("sar_bullish"))
-    ma_status = str(row.get("ma_status") or "")
     close = _as_float(row.get("close"))
     ema5 = _as_float(row.get("ema5"))
-    ema10 = _as_float(row.get("ema10"))
-    ma20 = _as_float(row.get("ma20"))
+    ema20 = _as_float(row.get("ema20"))
     strength = _as_float(row.get("close_strength")) or 0.0
 
-    price_ok = (
-        close is not None
-        and ema5 is not None
-        and ma20 is not None
-        and close > ema5
-        and close > ma20
-    )
-    ema_ok = (
-        ema5 is not None
-        and ema10 is not None
-        and (ema5 > ema10 or ma_status == MA_EMA_GOLDEN_CROSS)
-    )
+    price_ok = close is not None and ema20 is not None and close > ema20
+    ema_ok = ema5 is not None and ema20 is not None and ema5 > ema20
 
     if not sar_bullish and price_ok:
-        return "struktur bertentangan: harga di atas EMA5/SMA20 tetapi SAR tidak bullish"
+        return "struktur bertentangan: harga di atas EMA20 tetapi SAR tidak bullish"
     if sar_bullish and not price_ok:
-        return "struktur bertentangan: SAR bullish tetapi close tidak di atas EMA5 dan SMA20"
+        return "struktur bertentangan: SAR bullish tetapi close tidak di atas EMA20"
     if not sar_bullish:
         return "struktur lemah: SAR tidak bullish"
-    if not price_ok:
-        return "struktur lemah: close tidak di atas EMA5 dan SMA20"
     if not ema_ok:
-        return "struktur lemah: EMA5 belum di atas EMA10"
+        return "struktur lemah: EMA5 belum di atas EMA20"
     if strength < CLOSE_STRENGTH_MIN:
         return "close lemah: close_strength di bawah 0.65"
-    if ma_status == MA_BEARISH:
-        return "struktur lemah: status MA BEARISH"
-    if ma_status == MA_CONSOLIDATION:
-        return "struktur lemah: status MA CONSOLIDATION"
     return None
 
 
@@ -258,12 +217,11 @@ def recommend_action(row: dict[str, Any]) -> tuple[str, str]:
 
     flags = _flags(row)
     tier = _as_tier(row.get("tier"))
-    vol_ratio = _as_float(row.get("vol_ratio_10"))
+    vol_ratio = _as_float(row.get("vol_ratio_20"))
     vol_text = _fmt(vol_ratio) if vol_ratio is not None else "n/a"
     category = str(row.get("category") or CATEGORY_MIDCAP)
-    vol_min = 1.3 if category == CATEGORY_BLUECHIP else 1.5
     needs_volume = FLAG_NEEDS_VOLUME in flags or (
-        vol_ratio is not None and vol_ratio < vol_min
+        vol_ratio is not None and vol_ratio < VOL_RATIO_MIN
     )
     upper_shadow = _as_float(row.get("upper_shadow_ratio")) or 0.0
     dist = _as_float(row.get("dist_from_ema5_pct")) or 0.0
@@ -282,11 +240,23 @@ def recommend_action(row: dict[str, Any]) -> tuple[str, str]:
     if FLAG_HIGH_UPPER_SHADOW in flags or upper_shadow >= HIGH_UPPER_SHADOW_MIN:
         return REC_BUY_WEAKNESS, "upper shadow panjang; lebih aman beli saat pelemahan"
 
-    if tier == TIER_2 or needs_volume:
+    rsi = _as_float(row.get("rsi14"))
+    if rsi is not None and rsi > RSI_MAX:
+        return REC_WAIT, f"RSI {_fmt(rsi)} di atas 70; rawan koreksi"
+    if rsi is not None and rsi < RSI_MIN:
+        return REC_WAIT, f"RSI {_fmt(rsi)} di bawah 50; momentum belum kuat"
+
+    if needs_volume:
         return (
             REC_WAIT,
-            f"volume belum konfirmasi (vol_ratio_10 {vol_text})",
+            f"volume belum konfirmasi (vol_ratio_20 {vol_text})",
         )
+
+    if not (row.get("breakout_10d") or row.get("ema20_bounce")):
+        return REC_WAIT, "belum ada breakout high 10 hari atau pantulan dari EMA20"
+
+    if tier == TIER_2:
+        return REC_WAIT, "setup Tier 2; tunggu konfirmasi"
 
     if dist >= dist_max * 0.7:
         return REC_BUY_WEAKNESS, "harga sudah menjauh dari EMA5; tunggu pullback"
@@ -295,7 +265,7 @@ def recommend_action(row: dict[str, Any]) -> tuple[str, str]:
         setup = "Tier 1" if tier == TIER_1 else "setup momentum"
         return (
             REC_BUY_CLOSE,
-            f"{setup} dengan konfirmasi volume (vol_ratio_10 {vol_text})",
+            f"{setup} dengan konfirmasi volume (vol_ratio_20 {vol_text})",
         )
 
     return REC_WAIT, "struktur atau tier belum mendukung aksi beli"
@@ -335,8 +305,8 @@ def candidate_block(row: dict[str, Any]) -> str:
         f"{_fmt(row.get('low'))} / {_fmt(row.get('close'))} "
         f"({_fmt(row.get('pct_change'))}%)\n"
         f"Tier: {row.get('tier') or 'N/A'} | Flags: {flags}\n"
-        f"EMA5: {_fmt(row.get('ema5'))} | EMA10: {_fmt(row.get('ema10'))} | "
-        f"SMA20: {_fmt(row.get('ma20'))} | Status: {row.get('ma_status')}\n"
+        f"EMA5: {_fmt(row.get('ema5'))} | EMA20: {_fmt(row.get('ema20'))} | "
+        f"Status: {row.get('ma_status')}\n"
         f"Jarak ke EMA5: {_fmt(row.get('dist_from_ema5_pct'))}% | "
         f"close_strength: {_fmt(row.get('close_strength'), 3)} "
         f"({_fmt(row.get('close_strength_pct'))}%)\n"
@@ -344,17 +314,18 @@ def candidate_block(row: dict[str, Any]) -> str:
         f"SAR baru flip: {row.get('sar_just_flipped')}\n"
         f"RSI14: {_fmt(row.get('rsi14'))} | ATR14: {_fmt(row.get('atr14'))} "
         f"({_fmt(row.get('atr_pct'))}%)\n"
-        f"Vol ratio 10: {_fmt(row.get('vol_ratio_10'))} | "
+        f"Vol ratio 20: {_fmt(row.get('vol_ratio_20'))} | "
         f"Nilai transaksi: {_fmt(row.get('tx_value_bn'))} miliar IDR\n"
         f"High 5d: {_fmt(row.get('high_5d'))} | High 10d: {_fmt(row.get('high_10d'))} | "
         f"Low 5d: {_fmt(row.get('low_5d'))}\n"
+        f"Pemicu entry: {entry_trigger_text(row)}\n"
         f"Upper shadow ratio: {_fmt(row.get('upper_shadow_ratio'), 3)}\n"
         f"Score: {_fmt(row.get('score'))}\n"
         f"Rekomendasi acuan: {label} — {reason}\n"
-        f"Rencana acuan: entry close {_fmt(plan['entry_close'])} atau pullback EMA5 "
+        f"Rencana acuan: entry close {_fmt(plan['entry_close'])} atau pullback EMA20 "
         f"{_fmt(plan['entry_pullback'])}; TP1 {_fmt(plan['tp1'])}; TP2 {_fmt(plan['tp2'])}; "
-        f"SL {_fmt(plan['stop'])} (maks -{_fmt(plan['stop_pct'], 0)}%); "
-        f"R:R {_fmt(plan['rr'])}; time-stop hari 3-5 jika sideways.\n"
+        f"SL {_fmt(plan['stop'])} (-{_fmt(plan['stop_pct'])}%, {_fmt(plan['stop_atr'])} ATR); "
+        f"R:R {_fmt(plan['rr'])}; time-stop hari ke-5 jika belum bergerak.\n"
         f"Berita 5 hari:\n{_news_block(_news_items(row))}"
     )
 
@@ -553,7 +524,7 @@ def build_exit_prompt(
         f"Jarak ke high: {_fmt(market_data.get('dist_high_pct'))}%\n"
         f"SAR: {_fmt(market_data.get('sar_value'))} | "
         f"RSI14: {_fmt(market_data.get('rsi14'))} | "
-        f"vol_ratio_10: {_fmt(market_data.get('vol_ratio_10'))}\n"
+        f"vol_ratio_20: {_fmt(market_data.get('vol_ratio_20'))}\n"
         f"Upper shadow ratio: {_fmt(market_data.get('upper_shadow_ratio'), 3)}\n"
         f"Pengingat wajib: {YFINANCE_DELAY_REMINDER}"
     )
@@ -662,30 +633,32 @@ def fallback_html(
                 lines.append(f"• {title} <i>({source})</i>")
         lines.append(
             f"Teknikal: EMA5 <code>{_fmt(row.get('ema5'))}</code> "
-            f"EMA10 <code>{_fmt(row.get('ema10'))}</code> "
-            f"SMA20 <code>{_fmt(row.get('ma20'))}</code> "
+            f"EMA20 <code>{_fmt(row.get('ema20'))}</code> "
             f"RSI <code>{_fmt(row.get('rsi14'))}</code> "
             f"SAR <code>{_fmt(row.get('sar_value'))}</code> "
             f"close_strength <code>{_fmt(row.get('close_strength'), 3)}</code> "
-            f"vol_ratio_10 <code>{_fmt(row.get('vol_ratio_10'))}</code> "
+            f"vol_ratio_20 <code>{_fmt(row.get('vol_ratio_20'))}</code> "
             f"tx_value_bn <code>{_fmt(row.get('tx_value_bn'))}</code>"
         )
         lines.append(
-            f"Rencana 1-5 hari: entry close 15:40-15:50 "
-            f"<code>{_fmt(plan['entry_close'])}</code> atau pullback EMA5 "
+            f"Pemicu entry: {html.escape(entry_trigger_text(row))}"
+        )
+        lines.append(
+            f"Rencana maksimal 5 hari: entry close 15:40-15:50 "
+            f"<code>{_fmt(plan['entry_close'])}</code> atau pullback EMA20 "
             f"<code>{_fmt(plan['entry_pullback'])}</code>; "
-            f"TP1 1-2 hari <code>{_fmt(plan['tp1'])}</code> "
-            f"(+3 sampai +5% atau high_5d <code>{_fmt(row.get('high_5d'))}</code>); "
-            f"TP2 3-5 hari <code>{_fmt(plan['tp2'])}</code> "
-            f"(+6 sampai +10% atau high_10d <code>{_fmt(row.get('high_10d'))}</code>); "
-            f"SL ketat <code>{_fmt(plan['stop'])}</code> "
-            f"(low hari ini / EMA5 / maks -{_fmt(plan['stop_pct'], 0)}%, bukan SMA20); "
+            f"TP1 <code>{_fmt(plan['tp1'])}</code>; "
+            f"TP2 <code>{_fmt(plan['tp2'])}</code>; "
+            f"SL <code>{_fmt(plan['stop'])}</code> "
+            f"(-{_fmt(plan['stop_pct'])}%, {_fmt(plan['stop_atr'])} ATR); "
             f"R:R <code>{_fmt(plan['rr'])}</code>; "
-            f"time-stop hari 3-5 jika sideways."
+            f"time-stop hari ke-5 jika belum bergerak."
         )
         risk_notes: list[str] = []
         if FLAG_NEEDS_VOLUME in flags:
             risk_notes.append("volume tipis / belum konfirmasi")
+        if FLAG_NO_ENTRY_TRIGGER in flags:
+            risk_notes.append("belum ada pemicu entry")
         if FLAG_WEAK_CLOSE in flags:
             risk_notes.append("close lemah")
         if FLAG_OVEREXTENDED in flags:

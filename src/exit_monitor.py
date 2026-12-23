@@ -22,6 +22,7 @@ from src.portfolio_manager import (
     replace_position,
     today_wib,
 )
+from src.swing_rules import MAX_HOLD_DAYS
 from src.telegram_notifier import send_html
 
 logger = logging.getLogger(__name__)
@@ -40,8 +41,7 @@ TRAILING_DRAWDOWN_PCT = -2.5
 EXHAUSTION_GAIN = 0.05
 EXHAUSTION_SHADOW = 0.50
 EXHAUSTION_RSI = 78.0
-TIME_STOP_MIN_DAYS = 4
-TIME_STOP_PNL_MIN = -1.5
+TIME_STOP_MIN_DAYS = MAX_HOLD_DAYS
 TIME_STOP_PNL_MAX = 2.0
 TIME_STOP_AFTER = time(14, 30)
 
@@ -159,7 +159,7 @@ def build_market_data(position: dict[str, Any]) -> dict[str, Any]:
         "ema5": ema5,
         "sar_value": float(daily["sar_value"]),
         "rsi14": float(daily["rsi14"]),
-        "vol_ratio_10": float(daily["vol_ratio_10"]),
+        "vol_ratio_20": float(daily["vol_ratio_20"]),
         "upper_shadow_ratio": shadow,
         "highest_price": highest,
         "pnl_pct": pnl_pct,
@@ -206,7 +206,7 @@ def evaluate_trigger(
         return TRIGGER_EXHAUSTION
     if (
         days >= TIME_STOP_MIN_DAYS
-        and TIME_STOP_PNL_MIN <= pnl_pct <= TIME_STOP_PNL_MAX
+        and pnl_pct <= TIME_STOP_PNL_MAX
         and stamp.astimezone(WIB).time() >= TIME_STOP_AFTER
         and not _time_stop_sent_today(position, stamp)
     ):

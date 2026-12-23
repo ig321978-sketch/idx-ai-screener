@@ -1,4 +1,4 @@
-"""Watchlist screening for 1-5 day short-term momentum candidates."""
+"""Watchlist screening for 5-trading-day swing candidates."""
 
 from __future__ import annotations
 
@@ -23,12 +23,15 @@ from src.indicators import (
     MA_MOMENTUM_ALIGNED,
     compute_indicators,
 )
+from src.swing_rules import RSI_MAX, RSI_MIN, VOL_RATIO_MIN
 
 logger = logging.getLogger(__name__)
 
 TIER_1 = 1
 TIER_2 = 2
 FLAG_NEEDS_VOLUME = "NEEDS_VOLUME_CONFIRMATION"
+FLAG_NO_ENTRY_TRIGGER = "NO_ENTRY_TRIGGER"
+FLAG_RSI_OUT_OF_RANGE = "RSI_OUT_OF_RANGE"
 FLAG_LOW_LIQUIDITY = "LOW_LIQUIDITY"
 FLAG_OVEREXTENDED = "OVEREXTENDED"
 FLAG_WEAK_CLOSE = "WEAK_CLOSE"
@@ -45,12 +48,8 @@ BONUS_BREAKOUT_MA = 0.7
 
 BLUECHIP_PCT = (1.0, 7.0)
 BLUECHIP_DIST_MAX = 5.0
-BLUECHIP_RSI = (50.0, 70.0)
-BLUECHIP_VOL_TIER1 = 1.3
 MIDCAP_PCT = (1.5, 10.0)
 MIDCAP_DIST_MAX = 7.0
-MIDCAP_RSI = (52.0, 74.0)
-MIDCAP_VOL_TIER1 = 1.5
 
 
 def _category_limits(category: str) -> dict[str, Any]:
@@ -58,20 +57,16 @@ def _category_limits(category: str) -> dict[str, Any]:
         return {
             "pct": BLUECHIP_PCT,
             "dist_max": BLUECHIP_DIST_MAX,
-            "rsi": BLUECHIP_RSI,
-            "vol_tier1": BLUECHIP_VOL_TIER1,
         }
     return {
         "pct": MIDCAP_PCT,
         "dist_max": MIDCAP_DIST_MAX,
-        "rsi": MIDCAP_RSI,
-        "vol_tier1": MIDCAP_VOL_TIER1,
     }
 
 
 def composite_score(snapshot: dict[str, Any]) -> float:
-    """Score = tier + capped vol_ratio_10 + close_strength + SAR flip + EMA status."""
-    score = min(float(snapshot.get("vol_ratio_10") or 0.0), VOL_RATIO_CAP)
+    """Score = tier + capped vol_ratio_20 + close_strength + SAR flip + EMA status."""
+    score = min(float(snapshot.get("vol_ratio_20") or 0.0), VOL_RATIO_CAP)
     score += float(snapshot.get("close_strength") or 0.0)
     if snapshot.get("tier") == TIER_1:
         score += BONUS_TIER_1
@@ -109,21 +104,19 @@ def risk_flags(snapshot: dict[str, Any]) -> list[str]:
     shadow = float(snapshot.get("upper_shadow_ratio") or 0.0)
     if shadow >= HIGH_UPPER_SHADOW_MIN:
         flags.append(FLAG_HIGH_UPPER_SHADOW)
+    if not RSI_MIN <= float(snapshot.get("rsi14") or 0.0) <= RSI_MAX:
+        flags.append(FLAG_RSI_OUT_OF_RANGE)
     return flags
 
 
 def _base_structure_ok(snapshot: dict[str, Any]) -> bool:
     close = float(snapshot["close"])
     ema5 = float(snapshot["ema5"])
-    ema10 = float(snapshot["ema10"])
-    ma20 = float(snapshot["ma20"])
-    status = snapshot.get("ma_status")
-    ema_ok = ema5 > ema10 or status == MA_EMA_GOLDEN_CROSS
+    ema20 = float(snapshot["ema20"])
     return (
         bool(snapshot.get("sar_bullish"))
-        and close > ma20
-        and close > ema5
-        and ema_ok
+        and close > ema20
+        and ema5 > ema20
         and float(snapshot.get("close_strength") or 0.0) >= CLOSE_STRENGTH_MIN
     )
 
@@ -141,21 +134,24 @@ def classify_tier(snapshot: dict[str, Any]) -> tuple[int | None, list[str]]:
 
     pct = float(snapshot.get("pct_change") or 0.0)
     dist = float(snapshot.get("dist_from_ema5_pct") or 0.0)
-    rsi = float(snapshot.get("rsi14") or 0.0)
-    vol_ratio = float(snapshot.get("vol_ratio_10") or 0.0)
+    vol_ratio = float(snapshot.get("vol_ratio_20") or 0.0)
     pct_lo, pct_hi = limits["pct"]
-    rsi_lo, rsi_hi = limits["rsi"]
 
     if not (pct_lo <= pct <= pct_hi):
         return None, flags
     if dist > limits["dist_max"]:
         return None, flags
-    if not (rsi_lo <= rsi <= rsi_hi):
+    if FLAG_RSI_OUT_OF_RANGE in flags:
         return None, flags
 
-    if vol_ratio >= limits["vol_tier1"]:
+    has_volume = vol_ratio >= VOL_RATIO_MIN
+    has_trigger = bool(snapshot.get("breakout_10d") or snapshot.get("ema20_bounce"))
+    if has_volume and has_trigger:
         return TIER_1, flags
-    flags.append(FLAG_NEEDS_VOLUME)
+    if not has_volume:
+        flags.append(FLAG_NEEDS_VOLUME)
+    if not has_trigger:
+        flags.append(FLAG_NO_ENTRY_TRIGGER)
     return TIER_2, flags
 
 
@@ -168,7 +164,7 @@ def analyze_ticker(ticker: str, category: str | None = None) -> dict[str, Any]:
     tier, flags = classify_tier(snapshot)
     snapshot["tier"] = tier
     snapshot["flags"] = flags
-    snapshot["risk_flags"] = [flag for flag in flags if flag != FLAG_NEEDS_VOLUME]
+    snapshot["risk_flags"] = [flag for flag in flags if flag not in (FLAG_NEEDS_VOLUME, FLAG_NO_ENTRY_TRIGGER)]
     snapshot["score"] = composite_score(snapshot)
     snapshot["low_liquidity"] = FLAG_LOW_LIQUIDITY in flags
     return snapshot
@@ -202,18 +198,17 @@ def screen_watchlist(
             snapshot = analyze_ticker(ticker, category=category)
             analyzed.append(snapshot)
             logger.info(
-                "%s [%s] close=%.2f pct=%.2f ema5=%.2f ema10=%.2f ma20=%.2f "
-                "rsi=%.2f sar=%.2f vol_ratio_10=%.2f strength=%.2f tier=%s flags=%s",
+                "%s [%s] close=%.2f pct=%.2f ema5=%.2f ema20=%.2f "
+                "rsi=%.2f sar=%.2f vol_ratio_20=%.2f strength=%.2f tier=%s flags=%s",
                 ticker,
                 category,
                 snapshot["close"],
                 snapshot["pct_change"],
                 snapshot["ema5"],
-                snapshot["ema10"],
-                snapshot["ma20"],
+                snapshot["ema20"],
                 snapshot["rsi14"],
                 snapshot["sar_value"],
-                snapshot["vol_ratio_10"],
+                snapshot["vol_ratio_20"],
                 snapshot["close_strength"],
                 snapshot["tier"],
                 ",".join(snapshot.get("flags") or []) or "-",

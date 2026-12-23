@@ -21,6 +21,8 @@ from src.config import (
     ticker_category,
 )
 from src.data_fetcher import fetch_ohlcv
+from src.indicators import atr_wilder
+from src.swing_rules import atr_stop, risk_pct_target, risk_targets
 
 logger = logging.getLogger(__name__)
 
@@ -29,14 +31,6 @@ PORTFOLIO_PATH = ROOT_DIR / "portfolio.json"
 STATUS_OPEN = "OPEN"
 STATUS_CLOSED = "CLOSED"
 TABLE_NAME = "active_positions"
-
-SL_PCT_BLUECHIP = 0.03
-SL_PCT_MIDCAP = 0.04
-SL_TIGHTEST_PCT = 0.02
-TP1_PCT_BLUECHIP = 0.04
-TP1_PCT_MIDCAP = 0.06
-TP2_PCT_BLUECHIP = 0.08
-TP2_PCT_MIDCAP = 0.10
 
 POSITION_FIELDS = (
     "ticker",
@@ -295,36 +289,31 @@ def find_open(ticker: str, positions: list[dict[str, Any]] | None = None) -> dic
     return None
 
 
-def last_daily_low(ticker: str) -> float | None:
+def last_daily_atr(ticker: str) -> float | None:
     try:
-        frame = fetch_ohlcv(ticker)
-        if frame is None or frame.empty:
-            return None
-        return float(frame["Low"].iloc[-1])
+        frame = fetch_ohlcv(ticker).dropna(subset=["High", "Low", "Close"])
+        value = float(atr_wilder(frame["High"], frame["Low"], frame["Close"]).iloc[-1])
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Tidak bisa mengambil low harian %s: %s", ticker, exc)
+        logger.warning("Tidak bisa menghitung ATR harian %s: %s", ticker, exc)
         return None
+    return value if value > 0 else None
 
 
-def default_sl_price(buy_price: float, category: str, daily_low: float | None) -> float:
-    """Default SL: -3% bluechip / -4% midcap, or last daily low if tighter but not tighter than -2%."""
-    sl_pct = SL_PCT_BLUECHIP if category == CATEGORY_BLUECHIP else SL_PCT_MIDCAP
-    default_sl = buy_price * (1.0 - sl_pct)
-    tightest = buy_price * (1.0 - SL_TIGHTEST_PCT)
-    if daily_low is None or daily_low <= 0:
-        return round(default_sl, 4)
-    if daily_low > default_sl:
-        return round(min(daily_low, tightest), 4)
-    return round(default_sl, 4)
+def default_sl_price(buy_price: float, category: str, atr: float | None) -> float:
+    """Default SL from ATR; -3% bluechip / -4% midcap when ATR is unavailable."""
+    if atr is None:
+        return round(buy_price * (1.0 - risk_pct_target(category) / 100.0), 4)
+    stop = atr_stop(buy_price, atr, category)
+    if stop <= 0:
+        return round(buy_price * (1.0 - risk_pct_target(category) / 100.0), 4)
+    return round(stop, 4)
 
 
-def default_targets(buy_price: float, category: str) -> tuple[float, float]:
-    if category == CATEGORY_BLUECHIP:
-        tp1 = buy_price * (1.0 + TP1_PCT_BLUECHIP)
-        tp2 = buy_price * (1.0 + TP2_PCT_BLUECHIP)
-    else:
-        tp1 = buy_price * (1.0 + TP1_PCT_MIDCAP)
-        tp2 = buy_price * (1.0 + TP2_PCT_MIDCAP)
+def default_targets(buy_price: float, sl_price: float, category: str) -> tuple[float, float]:
+    """TP1 1.5x and TP2 2.5x the stop distance."""
+    if sl_price >= buy_price:
+        sl_price = buy_price * (1.0 - risk_pct_target(category) / 100.0)
+    tp1, tp2 = risk_targets(buy_price, sl_price)
     return round(tp1, 4), round(tp2, 4)
 
 
@@ -345,11 +334,11 @@ def open_buy(
         raise ValueError(f"{code} masih OPEN. Jual dulu dengan /jual {code}.")
 
     category = ticker_category(code)
-    daily_low = last_daily_low(code) if sl_price is None else None
+    atr = last_daily_atr(code) if sl_price is None else None
     resolved_sl = (
-        float(sl_price) if sl_price is not None else default_sl_price(buy_price, category, daily_low)
+        float(sl_price) if sl_price is not None else default_sl_price(buy_price, category, atr)
     )
-    default_tp1, default_tp2 = default_targets(buy_price, category)
+    default_tp1, default_tp2 = default_targets(buy_price, resolved_sl, category)
     resolved_tp1 = float(tp1_price) if tp1_price is not None else default_tp1
     resolved_tp2 = default_tp2
     if resolved_tp2 <= resolved_tp1:
